@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Turnkey Raspberry Pi 4 + Cell2Jack appliance software stack for a 24/7 WhatsApp Voice Phone"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Niklas Melton" }]
 dependencies = [
     "fastapi>=0.115.0",
@@ -25,6 +25,7 @@ linux = [
     "dbus-fast>=2.24.0",
 ]
 dev = [
+    "dbus-fast>=2.24.0",
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "ruff>=0.7.0",
@@ -54,7 +55,7 @@ line-length = 100
 select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
-"src/whatsapp_phone/hfp/bluez_ag.py" = ["F722", "UP037"]
+"src/whatsapp_phone/hfp/dbus_interfaces.py" = ["F722", "UP037"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -67,5 +68,9 @@ module = ["dbus_fast.*", "playwright.*", "fastapi.*", "uvicorn.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
-module = ["whatsapp_phone.web.app", "whatsapp_phone.hfp.bluez_ag"]
+module = [
+    "whatsapp_phone.web.app",
+    "whatsapp_phone.hfp.bluez_ag",
+    "whatsapp_phone.hfp.dbus_interfaces",
+]
 disallow_untyped_decorators = false

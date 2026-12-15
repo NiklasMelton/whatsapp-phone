@@ -106,96 +106,16 @@ class BlueZHFPGateway:
     async def start(self) -> None:
         from dbus_fast import BusType, Variant
         from dbus_fast.aio import MessageBus
-        from dbus_fast.service import ServiceInterface, method
+
+        from whatsapp_phone.hfp.dbus_interfaces import build_bluez_interfaces
 
         self._loop = asyncio.get_running_loop()
         self._running = True
         self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
 
-        gateway = self
-
-        class _BlueZProfile1(ServiceInterface):  # type: ignore[misc]
-            def __init__(self) -> None:
-                super().__init__("org.bluez.Profile1")
-
-            @method()
-            def Release(self) -> None:
-                logger.warning("BlueZ released HFP AG profile")
-
-            @method()
-            def NewConnection(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-                fd: "h",  # type: ignore[name-defined]  # noqa: F821
-                fd_properties: "a{sv}",  # type: ignore[valid-type]  # noqa: F821
-            ) -> None:
-                logger.info("BlueZ HFP NewConnection from %s (fd=%s)", device, fd)
-                gateway._on_new_connection(str(device), int(fd), dict(fd_properties))
-
-            @method()
-            def RequestDisconnection(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-            ) -> None:
-                logger.info("BlueZ HFP RequestDisconnection for %s", device)
-                gateway._on_disconnection(str(device))
-
-        self._bus.export(PROFILE_OBJECT_PATH, _BlueZProfile1())
-
-        class _HeadlessPairingAgent(ServiceInterface):  # type: ignore[misc]
-            """Auto-accepts Just Works / PIN 0000 pairing for headless Cell2Jack setup."""
-
-            def __init__(self) -> None:
-                super().__init__("org.bluez.Agent1")
-
-            @method()
-            def Release(self) -> None:
-                logger.info("BlueZ pairing agent released")
-
-            @method()
-            def RequestPinCode(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-            ) -> "s":  # type: ignore[name-defined]  # noqa: F821
-                logger.info("BlueZ RequestPinCode for %s -> 0000", device)
-                return "0000"
-
-            @method()
-            def RequestPasskey(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-            ) -> "u":  # type: ignore[name-defined]  # noqa: F821
-                logger.info("BlueZ RequestPasskey for %s -> 0", device)
-                return 0
-
-            @method()
-            def RequestConfirmation(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-                passkey: "u",  # type: ignore[name-defined]  # noqa: F821
-            ) -> None:
-                logger.info("BlueZ auto-confirming pairing for %s (passkey=%s)", device, passkey)
-
-            @method()
-            def RequestAuthorization(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-            ) -> None:
-                logger.info("BlueZ auto-authorizing device %s", device)
-
-            @method()
-            def AuthorizeService(
-                self,
-                device: "o",  # type: ignore[name-defined]  # noqa: F821
-                uuid: "s",  # type: ignore[name-defined]  # noqa: F821
-            ) -> None:
-                logger.info("BlueZ auto-authorizing service %s for %s", uuid, device)
-
-            @method()
-            def Cancel(self) -> None:
-                logger.info("BlueZ pairing canceled")
-
-        self._bus.export(AGENT_OBJECT_PATH, _HeadlessPairingAgent())
+        profile_iface, agent_iface = build_bluez_interfaces(self)
+        self._bus.export(PROFILE_OBJECT_PATH, profile_iface)
+        self._bus.export(AGENT_OBJECT_PATH, agent_iface)
 
         introspection = await self._bus.introspect(BLUEZ_BUS_NAME, "/org/bluez")
         obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/org/bluez", introspection)

@@ -103,6 +103,11 @@ install -Dm644 "${REPO_ROOT}/install/config/dnsmasq/whatsapp-phone-ap.conf" \
   /etc/whatsapp-phone/dnsmasq-ap.conf
 install -Dm644 "${REPO_ROOT}/install/config/avahi/whatsapp-phone.service" \
   /etc/avahi/services/whatsapp-phone.service
+# Publish IPv4 only over mDNS so macOS/iOS never stall on link-local/ULA IPv6
+if [[ -f /etc/avahi/avahi-daemon.conf ]]; then
+  sed -i 's/^#*use-ipv6=.*/use-ipv6=no/' /etc/avahi/avahi-daemon.conf
+  sed -i 's/^#*publish-aaaa-on-ipv4=.*/publish-aaaa-on-ipv4=no/' /etc/avahi/avahi-daemon.conf
+fi
 install -Dm644 "${REPO_ROOT}/install/config/journald/whatsapp-phone.conf" \
   /etc/systemd/journald.conf.d/whatsapp-phone.conf
 install -Dm644 "${REPO_ROOT}/install/config/systemd/watchdog.conf" \
@@ -147,10 +152,9 @@ systemctl restart systemd-journald avahi-daemon bluetooth dbus || true
 APP_UID="$(id -u "${APP_USER}")"
 loginctl enable-linger "${APP_USER}" || true
 systemctl start "user@${APP_UID}.service" || true
-sudo -u "${APP_USER}" \
-  XDG_RUNTIME_DIR="/run/user/${APP_UID}" \
-  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${APP_UID}/bus" \
-  systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service || true
+sleep 1
+systemctl --user --machine="${APP_USER}@.host" \
+  enable --now pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service || true
 
 systemctl enable --now \
   whatsapp-phone-xvfb.service \

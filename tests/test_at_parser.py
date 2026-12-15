@@ -102,3 +102,16 @@ def test_forced_cvsd_codec_preference() -> None:
     session = HFPATSession(preferred_codec="cvsd")
     session.feed(b"AT+BAC=1,2\r")
     assert session.selected_codec == HFPCodec.CVSD
+
+
+def test_dbus_fast_bluez_interfaces_instantiate_when_installed() -> None:
+    try:
+        import dbus_fast  # noqa: F401
+    except ImportError:
+        return  # Verified in CI where `pip install -e .[dev]` installs dbus-fast
+
+    from whatsapp_phone.hfp.dbus_interfaces import build_bluez_interfaces
+
+    profile_iface, agent_iface = build_bluez_interfaces(gateway=object())
+    assert profile_iface.name == "org.bluez.Profile1"
+    assert agent_iface.name == "org.bluez.Agent1"

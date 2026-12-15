@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import signal
+import sys
 from pathlib import Path
 
 from whatsapp_phone.audio import MockPromptPlayer, PipeWirePromptPlayer, PromptPlayer
@@ -114,9 +115,14 @@ async def run_daemon(
     except Exception:
         logger.exception("WhatsApp CDP startup failed; Web UI will still start for diagnostics")
 
+    bind_host = host_override or config.web_host
+    if sys.platform.startswith("linux") and bind_host == "0.0.0.0":
+        # Dual-stack IPv4+IPv6 socket on Linux so mDNS AAAA lookups never hang
+        bind_host = "::"
+
     uvi_config = uvicorn.Config(
         app,
-        host=host_override or config.web_host,
+        host=bind_host,
         port=port_override if port_override is not None else config.web_port,
         log_level="info",
         access_log=False,
