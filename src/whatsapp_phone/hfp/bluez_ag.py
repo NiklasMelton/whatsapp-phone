@@ -219,7 +219,10 @@ class BlueZHFPGateway:
                 self._loop.create_task(self.close_sco())
             return
 
+        raw_text = data.decode("ascii", errors="ignore").strip()
         responses, events = self._session.feed(data)
+        if raw_text and (events or any(b"ERROR" in r for r in responses)):
+            logger.info("HFP RX %r -> events=%s", raw_text, [type(e).__name__ for e in events])
         self._send_frames(responses)
         for event in events:
             if isinstance(event, CodecSelectedEvent):

@@ -424,13 +424,19 @@ class PlaywrightWhatsAppController:
                 return CallAttemptResult.FAILED
 
     async def answer_incoming_call(self) -> bool:
-        return await self._click_any(self.selectors.call_controls.get("accept_call_button", ()))
+        ok = await self._click_any(self.selectors.call_controls.get("accept_call_button", ()))
+        logger.info("WhatsApp answer_incoming_call click -> %s", ok)
+        return ok
 
     async def decline_incoming_call(self) -> bool:
-        return await self._click_any(self.selectors.call_controls.get("decline_call_button", ()))
+        ok = await self._click_any(self.selectors.call_controls.get("decline_call_button", ()))
+        logger.info("WhatsApp decline_incoming_call click -> %s", ok)
+        return ok
 
     async def end_call(self) -> bool:
-        return await self._click_any(self.selectors.call_controls.get("end_call_button", ()))
+        ok = await self._click_any(self.selectors.call_controls.get("end_call_button", ()))
+        logger.info("WhatsApp end_call click -> %s", ok)
+        return ok
 
     async def set_muted(self, muted: bool) -> bool:
         # Click mute toggle if button label does not match desired state
@@ -553,10 +559,16 @@ class PlaywrightWhatsAppController:
         if target is None:
             return False
         try:
-            await target.click()
+            await target.click(timeout=3000)
             return True
-        except Exception:
-            return False
+        except Exception as exc:
+            logger.warning("Normal click failed (%s); retrying with force=True", exc)
+            try:
+                await target.click(force=True, timeout=2000)
+                return True
+            except Exception as force_exc:
+                logger.warning("Force click also failed: %s", force_exc)
+                return False
 
     def _record_selector_warning(self, name: str) -> None:
         msg = f"Selector group '{name}' did not match live WhatsApp Web DOM"

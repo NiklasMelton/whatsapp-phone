@@ -136,7 +136,9 @@ class AppConfig:
                 mic_gain=_clamp(float(audio_raw.get("mic_gain", 0.85)), 0.0, 1.5),
                 sco_codec=_validate_codec(str(audio_raw.get("sco_codec", "cvsd"))),
                 virtual_sink=str(audio_raw.get("virtual_sink", "whatsapp_handset_sink")),
-                virtual_source=str(audio_raw.get("virtual_source", "whatsapp_handset_mic")),
+                virtual_source=_migrate_virtual_source(
+                    str(audio_raw.get("virtual_source", "whatsapp_handset_mic"))
+                ),
                 virtual_mic_sink=str(audio_raw.get("virtual_mic_sink", "whatsapp_mic_sink")),
             ),
             bluetooth=BluetoothConfig(
@@ -205,4 +207,10 @@ def _validate_codec(codec: str) -> str:
     normalized = codec.strip().lower()
     if normalized in {"auto", "msbc", "cvsd"}:
         return normalized
-    return "auto"
+    return "cvsd"
+
+
+def _migrate_virtual_source(name: str) -> str:
+    if not name or name == "whatsapp_handset_source":
+        return "whatsapp_handset_mic"
+    return name

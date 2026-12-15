@@ -27,6 +27,7 @@ ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   --disable-renderer-backgrounding \
   --use-fake-ui-for-media-stream \
   --autoplay-policy=no-user-gesture-required \
+  --disable-features=WebRtcPipeWireCamera,WebRtcPipeWireCapturer \
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port=9222 \
   --user-data-dir=/var/lib/whatsapp-phone/chrome-profile \

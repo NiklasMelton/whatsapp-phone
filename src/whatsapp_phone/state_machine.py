@@ -255,11 +255,12 @@ class CallOrchestrator:
     async def _on_handset_answer(self) -> None:
         async with self._lock:
             if self._state != CallState.INCOMING_RINGING:
-                logger.debug("Ignoring ATA in state %s", self._state)
+                logger.info("Ignoring ATA in state %s", self._state)
                 return
             my_gen = self._generation
             peer_number = self._peer_number or ""
 
+        logger.info("Handset off-hook (ATA) during incoming call; answering WhatsApp")
         await self.hfp.stop_ringing()
         try:
             answered = await self.whatsapp.answer_incoming_call()
@@ -284,6 +285,8 @@ class CallOrchestrator:
             self._generation += 1
             self._reset_to_idle_locked()
 
+        if prev_state != CallState.IDLE:
+            logger.info("Handset hangup (AT+CHUP) from state %s", prev_state)
         if prev_state == CallState.INCOMING_RINGING:
             await self.whatsapp.decline_incoming_call()
         elif prev_state in {
@@ -325,6 +328,11 @@ class CallOrchestrator:
             self._peer_name = caller_name or caller_number or "WhatsApp Caller"
             self._muted = False
 
+        logger.info(
+            "Incoming WhatsApp call from %s (%s); ringing handset",
+            self._peer_name,
+            self._peer_number,
+        )
         await self.hfp.notify_incoming_ring(self._peer_number or "", self._peer_name or "")
 
     async def _on_whatsapp_connected(self) -> None:
