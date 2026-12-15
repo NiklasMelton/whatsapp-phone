@@ -621,6 +621,8 @@ class BlueZHFPGateway:
             if not self._device_address or self._session is None:
                 return
 
+            # Pick up live SCO codec changes from Advanced Web UI without restart
+            self._session.preferred_codec = self.audio_config.sco_codec
             preferred = self._session.choose_codec()
             codecs_to_try = (
                 [HFPCodec.MSBC, HFPCodec.CVSD]

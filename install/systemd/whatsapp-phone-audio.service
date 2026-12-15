@@ -3,10 +3,10 @@ Description=WhatsApp Phone Dedicated PipeWire Audio Stack
 After=dbus.service
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=all
 User=whatsapp-phone
 Group=whatsapp-phone
-SupplementaryGroups=audio
 RuntimeDirectory=whatsapp-phone-audio
 RuntimeDirectoryMode=0700
 RuntimeDirectoryPreserve=yes

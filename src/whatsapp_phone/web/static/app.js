@@ -467,6 +467,39 @@
     }
   });
 
+  $("btn-restart-service").addEventListener("click", async () => {
+    if (!confirm("Restart the WhatsApp Phone service?")) return;
+    $("adv-config-msg").textContent = "Restarting phone service...";
+    try {
+      const res = await api("/api/advanced/restart-service", { method: "POST" });
+      $("adv-config-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-restart-browser").addEventListener("click", async () => {
+    if (!confirm("Restart the audio stack, WhatsApp browser, and phone service?")) return;
+    $("adv-config-msg").textContent = "Restarting audio & browser...";
+    try {
+      const res = await api("/api/advanced/restart-browser", { method: "POST" });
+      $("adv-config-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-reboot-pi").addEventListener("click", async () => {
+    if (!confirm("Reboot the entire Raspberry Pi? It will be back online in ~30 seconds.")) return;
+    $("adv-config-msg").textContent = "Rebooting device...";
+    try {
+      const res = await api("/api/advanced/reboot", { method: "POST" });
+      $("adv-config-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
   $("btn-clear-blocklist").addEventListener("click", async () => {
     try {
       const res = await api("/api/advanced/blocklist", { method: "DELETE" });

@@ -179,7 +179,18 @@ class AppServices:
 
     def save_config(self, cfg: AppConfig) -> None:
         self.orchestrator.config = cfg
+        if hasattr(self.hfp, "audio_config"):
+            self.hfp.audio_config = cfg.audio
+        if hasattr(self.hfp, "bt_config"):
+            self.hfp.bt_config = cfg.bluetooth
         self.config_store.save(cfg)
+
+    def trigger_system_action(self, action: str) -> None:
+        """Request a root-managed restart/reboot cleanly via watchdog IPC."""
+        atomic_write_json(
+            self.state_dir / "system_command.json",
+            {"requested_at": int(time.time()), "action": action},
+        )
 
     def read_blocklist(self) -> list[str]:
         path = self.state_dir / "blocklist.json"
@@ -609,6 +620,51 @@ def create_app(services: AppServices) -> Any:
             content={
                 "ok": reloaded,
                 "message": "WhatsApp Web reloaded." if reloaded else "Browser not connected.",
+            }
+        )
+
+    @app.post("/api/advanced/restart-service")
+    async def api_restart_service() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot restart during an active call."},
+            )
+        services.trigger_system_action("restart_service")
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": "Restarting phone service (takes ~5 seconds)...",
+            }
+        )
+
+    @app.post("/api/advanced/restart-browser")
+    async def api_restart_browser() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot restart during an active call."},
+            )
+        services.trigger_system_action("restart_browser")
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": "Restarting audio stack, browser, and phone service (~10 seconds)...",
+            }
+        )
+
+    @app.post("/api/advanced/reboot")
+    async def api_reboot_device() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot reboot during an active call."},
+            )
+        services.trigger_system_action("reboot")
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": "Rebooting Raspberry Pi (back online in ~30 seconds)...",
             }
         )
 

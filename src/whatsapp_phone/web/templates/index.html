@@ -163,9 +163,9 @@
           <div class="adv-grid">
             <label>SCO Audio Codec
               <select id="adv-codec">
+                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband - Recommended for Pi 4)</option>
                 <option value="auto" {{ "selected" if status.settings.sco_codec == "auto" else "" }}>Auto (mSBC with CVSD fallback)</option>
                 <option value="msbc" {{ "selected" if status.settings.sco_codec == "msbc" else "" }}>mSBC (16 kHz Wideband)</option>
-                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband)</option>
               </select>
             </label>
             <label>Cell2Jack Name Prefix
@@ -197,8 +197,13 @@
           </label>
           <div class="btn-row">
             <button type="submit" class="btn primary">Save Advanced Settings</button>
-            <button type="button" id="btn-reload-wa" class="btn">Reload WhatsApp Web</button>
+            <button type="button" id="btn-reload-wa" class="btn">Reload WhatsApp Tab</button>
             <button type="button" id="btn-clear-blocklist" class="btn">Clear Update Blocklist</button>
+          </div>
+          <div class="btn-row">
+            <button type="button" id="btn-restart-service" class="btn">Restart Phone Service</button>
+            <button type="button" id="btn-restart-browser" class="btn">Restart Audio &amp; Browser</button>
+            <button type="button" id="btn-reboot-pi" class="btn danger">Reboot Device</button>
           </div>
           <div id="adv-config-msg" class="feedback"></div>
         </form>

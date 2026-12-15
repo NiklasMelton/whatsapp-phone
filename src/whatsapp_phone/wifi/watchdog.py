@@ -57,9 +57,33 @@ async def run_watchdog(*, state_dir: Path | None = None) -> None:
     # 2. IPC command loop (from Web UI & **999# handset service code)
     cmd_path = resolved_state / "wifi_command.json"
     res_path = resolved_state / "wifi_result.json"
+    sys_cmd_path = resolved_state / "system_command.json"
     last_req_id: str | None = None
 
     while not stop_event.is_set():
+        if sys_cmd_path.is_file():
+            try:
+                sys_cmd: dict[str, Any] = json.loads(sys_cmd_path.read_text(encoding="utf-8"))
+                sys_cmd_path.unlink(missing_ok=True)
+                sys_action = str(sys_cmd.get("action", ""))
+                logger.warning("Executing privileged system action from Web UI: %s", sys_action)
+                if sys_action == "restart_service":
+                    await asyncio.create_subprocess_exec(
+                        "systemctl", "restart", "whatsapp-phone.service"
+                    )
+                elif sys_action == "restart_browser":
+                    await asyncio.create_subprocess_exec(
+                        "systemctl",
+                        "restart",
+                        "whatsapp-phone-audio.service",
+                        "whatsapp-phone-browser.service",
+                        "whatsapp-phone.service",
+                    )
+                elif sys_action == "reboot":
+                    await asyncio.create_subprocess_exec("systemctl", "reboot")
+            except Exception as exc:
+                logger.exception("Error processing system IPC command: %s", exc)
+
         if cmd_path.is_file():
             try:
                 cmd: dict[str, Any] = json.loads(cmd_path.read_text(encoding="utf-8"))
