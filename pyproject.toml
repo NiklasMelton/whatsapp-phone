@@ -64,7 +64,7 @@ strict = true
 warn_unused_ignores = false
 
 [[tool.mypy.overrides]]
-module = ["dbus_fast.*", "playwright.*", "fastapi.*", "uvicorn.*"]
+module = ["dbus_fast.*", "playwright.*", "fastapi.*", "uvicorn.*", "qrcode.*"]
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]

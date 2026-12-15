@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import logging
 import re
@@ -447,8 +448,22 @@ class PlaywrightWhatsAppController:
             except Exception:
                 pass
 
+        # Fast path: extract raw QR token from div[data-ref] and render PNG in Python
+        # (avoids slow/flaky software-composited canvas screenshots under Xvfb)
+        for sel in self.selectors.app_state.get("qr_container_data_ref", ()):
+            try:
+                ref_val = await self._page.locator(sel).first.get_attribute(
+                    "data-ref", timeout=800
+                )
+                if ref_val:
+                    rendered = _render_qr_png(ref_val)
+                    if rendered is not None:
+                        return rendered
+            except Exception:
+                continue
+
         canvas = await self._first_visible(
-            self.selectors.app_state.get("qr_canvas", ()), timeout_ms=2000
+            self.selectors.app_state.get("qr_canvas", ()), timeout_ms=2500
         )
         if canvas is None:
             return None
@@ -499,3 +514,14 @@ class PlaywrightWhatsAppController:
                 await self._callback(event)
             except Exception:
                 logger.exception("Error dispatching WhatsApp event %r", event)
+
+
+def _render_qr_png(data: str) -> bytes | None:
+    try:
+        import qrcode
+    except ImportError:
+        return None
+    img = qrcode.make(data)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()

@@ -146,7 +146,10 @@ for unit in \
 done
 
 systemctl daemon-reload
-systemctl restart systemd-journald avahi-daemon bluetooth dbus || true
+systemctl reload dbus || true
+systemctl restart systemd-journald bluetooth || true
+systemctl enable --now avahi-daemon || true
+systemctl restart avahi-daemon || true
 
 # Start the dedicated user's systemd + PipeWire session immediately (no reboot required)
 APP_UID="$(id -u "${APP_USER}")"
