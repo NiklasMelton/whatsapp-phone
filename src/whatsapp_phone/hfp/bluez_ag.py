@@ -112,7 +112,9 @@ class BlueZHFPGateway:
 
         self._loop = asyncio.get_running_loop()
         self._running = True
-        self._bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+        self._bus = await MessageBus(
+            bus_type=BusType.SYSTEM, negotiate_unix_fd=True
+        ).connect()
 
         profile_iface, agent_iface = build_bluez_interfaces(self)
         self._bus.export(PROFILE_OBJECT_PATH, profile_iface)
