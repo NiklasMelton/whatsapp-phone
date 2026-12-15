@@ -128,7 +128,8 @@ if ! grep -qE '^tmpfs\s+/tmp\s' /etc/fstab; then
   echo 'tmpfs /tmp tmpfs defaults,noatime,nosuid,size=256m 0 0' >> /etc/fstab
 fi
 
-# 9. Enable Bluetooth auto-power on boot
+# 9. Unblock and enable Bluetooth auto-power on boot
+rfkill unblock bluetooth || true
 if [[ -f /etc/bluetooth/main.conf ]]; then
   sed -i 's/^#*AutoEnable=.*/AutoEnable=true/' /etc/bluetooth/main.conf
 fi

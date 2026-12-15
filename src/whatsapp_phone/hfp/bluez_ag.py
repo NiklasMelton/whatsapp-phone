@@ -434,18 +434,26 @@ class BlueZHFPGateway:
             if addr_v is None:
                 continue
             addr = str(addr_v.value).upper()
-            name_v = props.get("Alias") or props.get("Name")
-            name = str(name_v.value) if name_v is not None else addr
+            real_name_v = props.get("Name")
+            alias_v = props.get("Alias")
+            real_name = str(real_name_v.value).strip() if real_name_v is not None else ""
+            alias = str(alias_v.value).strip() if alias_v is not None else ""
+            # BlueZ defaults Alias to AA-BB-CC-DD-EE-FF when a BLE beacon has no name
+            alias_is_mac = alias.replace("-", ":").upper() == addr
+            name = real_name or ("" if alias_is_mac else alias)
             paired = bool(props["Paired"].value) if "Paired" in props else False
             connected = bool(props["Connected"].value) if "Connected" in props else False
             trusted = bool(props["Trusted"].value) if "Trusted" in props else False
+            if not name and not paired:
+                continue
+            display_name = name or addr
             rssi_v = props.get("RSSI")
             rssi = int(rssi_v.value) if rssi_v is not None else None
-            is_c2j = prefix in name.lower()
+            is_c2j = prefix in display_name.lower()
             devices.append(
                 BluetoothDeviceInfo(
                     address=addr,
-                    name=name,
+                    name=display_name,
                     paired=paired,
                     connected=connected,
                     trusted=trusted,
@@ -482,12 +490,17 @@ class BlueZHFPGateway:
                 await props.call_set("org.bluez.Adapter1", "Powered", Variant("b", True))
                 await props.call_set("org.bluez.Adapter1", "Pairable", Variant("b", True))
 
+            # Filter to Bluetooth Classic (BR/EDR) so Cell2Jack resolves its real Name
+            # quickly and random unnamed BLE MAC beacons don't clutter the scan list.
+            with contextlib.suppress(Exception):
+                await adapter.call_set_discovery_filter({"Transport": Variant("s", "bredr")})
+
             started = False
             try:
                 await adapter.call_start_discovery()
                 started = True
             except Exception as exc:
-                logger.debug("StartDiscovery notice: %s", exc)
+                logger.warning("Bluetooth StartDiscovery failed: %s", exc)
 
             try:
                 await asyncio.sleep(max(2.0, min(20.0, duration_sec)))
