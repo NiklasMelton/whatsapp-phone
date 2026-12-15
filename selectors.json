@@ -15,7 +15,7 @@
     "qr_canvas": [
       "canvas[aria-label*='Scan']",
       "div[data-ref] canvas",
-      "canvas"
+      "[data-testid='qrcode'] canvas"
     ],
     "qr_container_data_ref": [
       "div[data-ref]"

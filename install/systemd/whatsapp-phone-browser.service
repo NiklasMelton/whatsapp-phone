@@ -13,9 +13,13 @@ Environment=PIPEWIRE_RUNTIME_DIR=/run/whatsapp-phone-audio
 Environment=PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native
 EnvironmentFile=-/etc/whatsapp-phone/chromium-extra-flags.env
 ExecStartPre=/bin/mkdir -p /var/lib/whatsapp-phone/chrome-profile /tmp/whatsapp-phone-chrome-cache
+ExecStartPre=/bin/rm -f /var/lib/whatsapp-phone/chrome-profile/SingletonLock /var/lib/whatsapp-phone/chrome-profile/SingletonSocket /var/lib/whatsapp-phone/chrome-profile/SingletonCookie
 ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   --no-first-run \
   --no-default-browser-check \
+  --password-store=basic \
+  --disable-session-crashed-bubble \
+  --hide-crash-restore-bubble \
   --disable-dev-shm-usage \
   --disable-gpu-sandbox \
   --disable-background-timer-throttling \
@@ -32,6 +36,7 @@ ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   https://web.whatsapp.com/'
 Restart=always
 RestartSec=5
+TimeoutStopSec=15
 MemoryMax=2G
 
 [Install]

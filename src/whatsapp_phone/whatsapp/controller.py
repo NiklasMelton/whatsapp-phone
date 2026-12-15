@@ -132,6 +132,8 @@ class PlaywrightWhatsAppController:
         self._running = False
         self._watchdog_task: asyncio.Task[None] | None = None
         self._nav_lock = asyncio.Lock()
+        self._last_auto_reload_ts: float = 0.0
+        self._loading_since_ts: float | None = None
 
     def set_event_callback(self, callback: WhatsAppEventCallback) -> None:
         self._callback = callback
@@ -279,8 +281,35 @@ class PlaywrightWhatsAppController:
 
     async def _check_health_and_state(self) -> None:
         assert self._page is not None
-        # Ping JS runtime to catch frozen renderer tabs
-        await asyncio.wait_for(self._page.evaluate("1"), timeout=4.0)
+        # Ping JS runtime to catch frozen renderer tabs and detect Chromium offline error pages
+        page_info: dict[str, Any] = await asyncio.wait_for(
+            self._page.evaluate(
+                """() => ({
+                    href: window.location.href || '',
+                    isErrorPage: Boolean(document.querySelector('#main-frame-error, .neterror')),
+                })"""
+            ),
+            timeout=4.0,
+        )
+        href = str(page_info.get("href", ""))
+        is_error_page = bool(page_info.get("isErrorPage")) or href.startswith("chrome-error://")
+        now = asyncio.get_running_loop().time()
+
+        if is_error_page or ("web.whatsapp.com" not in href):
+            self._loading_since_ts = None
+            await self._set_link_state(WhatsAppLinkState.LOADING)
+            if now - self._last_auto_reload_ts >= 15.0:
+                self._last_auto_reload_ts = now
+                logger.warning(
+                    "WhatsApp tab on error/blank page (%s); auto-reloading web.whatsapp.com",
+                    href,
+                )
+                base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+                with contextlib.suppress(Exception):
+                    await self._page.goto(base_url, wait_until="domcontentloaded", timeout=25_000)
+                    await self._install_observer(self._page)
+            return
+
         await self._install_observer(self._page)
 
         # Auto-recover from "WhatsApp is open in another window -> Use Here"
@@ -305,6 +334,7 @@ class PlaywrightWhatsAppController:
         if await self._first_visible(
             self.selectors.app_state.get("logged_in_markers", ()), timeout_ms=250
         ):
+            self._loading_since_ts = None
             await self._set_link_state(WhatsAppLinkState.LINKED)
             return
 
@@ -313,8 +343,20 @@ class PlaywrightWhatsAppController:
         ) or await self._first_visible(
             self.selectors.linking_phone_number.get("link_with_phone_button", ()), timeout_ms=250
         ):
+            self._loading_since_ts = None
             await self._set_link_state(WhatsAppLinkState.NEEDS_LINK)
             return
+
+        if self._loading_since_ts is None:
+            self._loading_since_ts = now
+        elif now - self._loading_since_ts >= 60.0 and now - self._last_auto_reload_ts >= 60.0:
+            self._last_auto_reload_ts = now
+            self._loading_since_ts = now
+            logger.warning("WhatsApp Web stuck in loading state for >60s; auto-reloading")
+            base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+            with contextlib.suppress(Exception):
+                await self._page.goto(base_url, wait_until="domcontentloaded", timeout=25_000)
+                await self._install_observer(self._page)
 
         await self._set_link_state(WhatsAppLinkState.LOADING)
 

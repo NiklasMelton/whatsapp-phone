@@ -71,16 +71,24 @@
       $("stat-handset-sub").textContent = s.handset.device_name || "Waiting for Cell2Jack";
 
       const waCard = $("card-wa");
+      const linkState = s.whatsapp.link_state || "disconnected";
       waIsLinked = Boolean(s.whatsapp.linked);
+      const waNeedsLink = linkState === "needs_link";
       waCard.className = "stat-card " + (waIsLinked ? "ok" : "warn");
-      $("stat-wa").textContent = waIsLinked ? "Linked & Ready" : "Needs Linking";
+      $("stat-wa").textContent = waIsLinked
+        ? "Linked & Ready"
+        : (waNeedsLink ? "Needs Linking" : "Connecting...");
       $("stat-wa-sub").textContent = s.call.state === "idle"
-        ? (s.whatsapp.cdp_connected ? "Ready" : "Browser starting...")
+        ? (waIsLinked
+            ? "Ready"
+            : (waNeedsLink
+                ? "Ready to link"
+                : (s.whatsapp.cdp_connected ? "Loading saved WhatsApp session..." : "Browser starting...")))
         : ("Call: " + s.call.state + (s.call.peer_name ? " (" + s.call.peer_name + ")" : ""));
 
       $("wa-linked-banner").classList.toggle("hidden", !waIsLinked);
-      $("wa-link-controls").classList.toggle("hidden", waIsLinked);
-      if (waIsLinked) syncQrPolling();
+      $("wa-link-controls").classList.toggle("hidden", !waNeedsLink);
+      if (!waNeedsLink) syncQrPolling();
 
       const warns = s.whatsapp.selector_warnings || [];
       const warnBox = $("wa-selector-warn");
