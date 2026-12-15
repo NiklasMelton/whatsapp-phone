@@ -106,10 +106,11 @@ class PlaywrightWhatsAppController:
         cdp_url: str = "http://127.0.0.1:9222",
         *,
         selectors_path: Path | str | None = None,
+        state_dir: Path | str | None = None,
         health_interval_sec: float = 5.0,
     ) -> None:
         self.cdp_url = cdp_url
-        self.selectors: SelectorBundle = load_selectors(selectors_path)
+        self.selectors: SelectorBundle = load_selectors(selectors_path, state_dir=state_dir)
         self.health_interval_sec = health_interval_sec
 
         self._callback: WhatsAppEventCallback | None = None
@@ -119,6 +120,7 @@ class PlaywrightWhatsAppController:
         self._link_state = WhatsAppLinkState.DISCONNECTED
         self._cdp_connected = False
         self._last_error: str | None = None
+        self._selector_warnings: list[str] = []
 
         self._running = False
         self._watchdog_task: asyncio.Task[None] | None = None
@@ -132,7 +134,26 @@ class PlaywrightWhatsAppController:
             link_state=self._link_state,
             cdp_connected=self._cdp_connected,
             last_error=self._last_error,
+            selector_source=self.selectors.source,
+            selector_warnings=tuple(self._selector_warnings),
         )
+
+    def reload_selectors(self, bundle: SelectorBundle) -> None:
+        self.selectors = bundle
+        self._selector_warnings.clear()
+
+    async def reload_page(self) -> bool:
+        if not self._cdp_connected or self._page is None:
+            return False
+        async with self._nav_lock:
+            try:
+                base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+                await self._page.goto(base_url, wait_until="domcontentloaded", timeout=25_000)
+                await self._install_observer(self._page)
+                return True
+            except Exception as exc:
+                self._last_error = f"reload_page failed: {exc}"
+                return False
 
     async def start(self) -> None:
         self._running = True
@@ -320,6 +341,7 @@ class PlaywrightWhatsAppController:
                         timeout_ms=300,
                     )
                     if call_btn is not None:
+                        self._clear_selector_warning("voice_call_button")
                         await call_btn.click()
                         # Wait briefly for call UI markers to appear
                         active = await self._first_visible(
@@ -334,6 +356,7 @@ class PlaywrightWhatsAppController:
 
                     await asyncio.sleep(0.25)
 
+                self._record_selector_warning("voice_call_button")
                 return CallAttemptResult.FAILED
             except Exception as exc:
                 self._last_error = f"place_voice_call failed: {exc}"
@@ -460,6 +483,16 @@ class PlaywrightWhatsAppController:
             return True
         except Exception:
             return False
+
+    def _record_selector_warning(self, name: str) -> None:
+        msg = f"Selector group '{name}' did not match live WhatsApp Web DOM"
+        if msg not in self._selector_warnings:
+            self._selector_warnings.append(msg)
+            logger.warning(msg)
+
+    def _clear_selector_warning(self, name: str) -> None:
+        prefix = f"Selector group '{name}'"
+        self._selector_warnings = [w for w in self._selector_warnings if not w.startswith(prefix)]
 
     async def _set_link_state(self, state: WhatsAppLinkState) -> None:
         if state != self._link_state:

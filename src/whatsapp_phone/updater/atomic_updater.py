@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_phone.config import ConfigStore, atomic_write_json, resolve_state_dir
+from whatsapp_phone.updater.infra_manager import InfraApplyResult, apply_infra_manifest
 from whatsapp_phone.updater.release_client import (
     GitHubReleaseClient,
     ReleaseClient,
@@ -34,6 +35,7 @@ DEFAULT_INSTALL_ROOT = Path("/opt/whatsapp-phone")
 HealthChecker = Callable[[], Awaitable[dict[str, Any] | None]]
 ServiceRestarter = Callable[[], Awaitable[bool]]
 ReleasePreparer = Callable[[Path], Awaitable[bool]]
+InfraApplier = Callable[[Path, bool], Awaitable[InfraApplyResult]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,6 +80,7 @@ class AtomicUpdater:
         health_checker: HealthChecker | None = None,
         service_restarter: ServiceRestarter | None = None,
         release_preparer: ReleasePreparer | None = None,
+        infra_applier: InfraApplier | None = None,
         health_timeout_sec: float = 90.0,
         health_poll_sec: float = 2.0,
         keep_releases: int = 3,
@@ -91,10 +94,12 @@ class AtomicUpdater:
         self.state_path = self.state_dir / "updater_state.json"
 
         cfg = ConfigStore(self.state_dir).load()
+        self.auto_upgrade_chromium = cfg.updater.auto_upgrade_chromium
         self.release_client = release_client or GitHubReleaseClient(cfg.updater.github_repo)
         self.health_checker = health_checker or _default_http_health_checker
         self.service_restarter = service_restarter or _default_systemd_restarter
         self.release_preparer = release_preparer or _default_release_preparer
+        self.infra_applier = infra_applier or _default_infra_applier
         self.health_timeout_sec = health_timeout_sec
         self.health_poll_sec = health_poll_sec
         self.keep_releases = max(2, keep_releases)
@@ -174,11 +179,16 @@ class AtomicUpdater:
             return outcome
 
         if release is None or (current_ver and not is_newer_version(release.version, current_ver)):
+            infra_note = ""
+            if previous_target is not None and self.auto_upgrade_chromium:
+                infra_res = await self.infra_applier(previous_target, True)
+                if infra_res.message:
+                    infra_note = f" {infra_res.message}"
             outcome = UpdateOutcome(
                 status="up_to_date",
                 from_version=current_ver,
                 to_version=release.version if release else current_ver,
-                message=f"Already running latest version ({current_ver}).",
+                message=f"Already running latest version ({current_ver}).{infra_note}",
             )
             self._record_state(outcome)
             return outcome
@@ -251,8 +261,19 @@ class AtomicUpdater:
             self._record_state(outcome)
             return outcome
 
-        # 7. Atomic symlink swap + restart + health verification
+        # 7. Apply release infra.json (Chromium / apt packages), then atomic symlink swap + restart
         target_dir = self.releases_dir / release.version
+        infra_res = await self.infra_applier(target_dir, self.auto_upgrade_chromium)
+        if not infra_res.ok:
+            outcome = UpdateOutcome(
+                status="failed",
+                from_version=current_ver,
+                to_version=release.version,
+                message=f"Infrastructure update failed before switch: {infra_res.message}",
+            )
+            self._record_state(outcome)
+            return outcome
+
         atomic_symlink_swap(self.current_link, target_dir)
         restarted = await self.service_restarter()
         healthy = restarted and await self._wait_for_healthy(release.version)
@@ -344,6 +365,10 @@ async def _default_systemd_restarter() -> bool:
         logger.error("systemctl restart failed: %s", err.decode("utf-8", errors="ignore"))
         return False
     return True
+
+
+async def _default_infra_applier(release_dir: Path, allow_apt: bool) -> InfraApplyResult:
+    return await apply_infra_manifest(release_dir, allow_apt_upgrades=allow_apt)
 
 
 async def _default_release_preparer(release_dir: Path) -> bool:

@@ -96,6 +96,7 @@ class WiFiConfig:
 class UpdaterConfig:
     github_repo: str = DEFAULT_GITHUB_REPO
     auto_update_enabled: bool = True
+    auto_upgrade_chromium: bool = True
     check_hour_local: int = 4
     health_check_timeout_sec: int = 90
     keep_releases: int = 3
@@ -157,6 +158,7 @@ class AppConfig:
             updater=UpdaterConfig(
                 github_repo=str(upd_raw.get("github_repo", DEFAULT_GITHUB_REPO)),
                 auto_update_enabled=bool(upd_raw.get("auto_update_enabled", True)),
+                auto_upgrade_chromium=bool(upd_raw.get("auto_upgrade_chromium", True)),
                 check_hour_local=int(upd_raw.get("check_hour_local", 4)) % 24,
                 health_check_timeout_sec=max(15, int(upd_raw.get("health_check_timeout_sec", 90))),
                 keep_releases=max(2, int(upd_raw.get("keep_releases", 3))),

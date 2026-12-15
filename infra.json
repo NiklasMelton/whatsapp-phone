@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "notes": "Release-controlled system infrastructure manifest applied safely by the 04:00 AM root updater only when no call is active.",
+  "apt_ensure": [
+    "chromium",
+    "bluez",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber",
+    "libsbc1",
+    "espeak-ng"
+  ],
+  "apt_upgrade": [
+    "chromium",
+    "bluez",
+    "pipewire",
+    "pipewire-pulse",
+    "wireplumber"
+  ],
+  "apt_pins": {},
+  "chromium_extra_flags": []
+}

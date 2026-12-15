@@ -24,6 +24,12 @@ from whatsapp_phone.hfp.interface import HFPBackend
 from whatsapp_phone.speed_dial import SpeedDialStore, normalize_phone_number
 from whatsapp_phone.state_machine import CallOrchestrator
 from whatsapp_phone.whatsapp.interface import WhatsAppController, WhatsAppLinkState
+from whatsapp_phone.whatsapp.selectors import (
+    SelectorBundle,
+    clear_selectors_override,
+    load_selectors,
+    save_selectors_override,
+)
 from whatsapp_phone.wifi.manager import WiFiManager, wifi_connect_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -76,6 +82,8 @@ class AppServices:
                 "linked": wa.link_state == WhatsAppLinkState.LINKED,
                 "cdp_connected": wa.cdp_connected,
                 "last_error": wa.last_error,
+                "selector_source": wa.selector_source,
+                "selector_warnings": list(wa.selector_warnings),
             },
             "wifi": asdict(wifi),
             "settings": {
@@ -84,8 +92,16 @@ class AppServices:
                 "mic_gain": cfg.audio.mic_gain,
                 "sco_codec": cfg.audio.sco_codec,
                 "github_repo": cfg.updater.github_repo,
+                "auto_update_enabled": cfg.updater.auto_update_enabled,
+                "auto_upgrade_chromium": cfg.updater.auto_upgrade_chromium,
+                "check_hour_local": cfg.updater.check_hour_local,
+                "device_name_prefix": cfg.bluetooth.device_name_prefix,
+                "paired_address": cfg.bluetooth.paired_address,
+                "ring_cadence_sec": cfg.bluetooth.ring_cadence_sec,
+                "reconnect_interval_sec": cfg.bluetooth.reconnect_interval_sec,
             },
             "updater": updater_state,
+            "blocklist": self.read_blocklist(),
         }
 
     def build_health_payload(self) -> dict[str, Any]:
@@ -143,6 +159,66 @@ class AppServices:
     def save_config(self, cfg: AppConfig) -> None:
         self.orchestrator.config = cfg
         self.config_store.save(cfg)
+
+    def read_blocklist(self) -> list[str]:
+        path = self.state_dir / "blocklist.json"
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return [str(v) for v in raw.get("blocked_versions", [])]
+        except (OSError, json.JSONDecodeError, AttributeError):
+            return []
+
+    def clear_blocklist(self) -> None:
+        (self.state_dir / "blocklist.json").unlink(missing_ok=True)
+
+    def update_advanced_config(self, updates: dict[str, Any]) -> AppConfig:
+        cfg = self.config_store.load()
+        if "sco_codec" in updates:
+            codec = str(updates["sco_codec"]).strip().lower()
+            if codec not in {"auto", "msbc", "cvsd"}:
+                raise ValueError("sco_codec must be one of: auto, msbc, cvsd")
+            cfg.audio.sco_codec = codec
+        if "device_name_prefix" in updates:
+            prefix = str(updates["device_name_prefix"]).strip()
+            if prefix:
+                cfg.bluetooth.device_name_prefix = prefix
+        if "paired_address" in updates:
+            addr = str(updates["paired_address"] or "").strip().upper()
+            cfg.bluetooth.paired_address = addr or None
+        if "ring_cadence_sec" in updates:
+            cfg.bluetooth.ring_cadence_sec = max(1.0, min(15.0, float(updates["ring_cadence_sec"])))
+        if "reconnect_interval_sec" in updates:
+            cfg.bluetooth.reconnect_interval_sec = max(
+                2.0, min(60.0, float(updates["reconnect_interval_sec"]))
+            )
+        if "github_repo" in updates:
+            repo = str(updates["github_repo"]).strip()
+            if "/" not in repo or len(repo.split("/")) != 2:
+                raise ValueError("github_repo must be in 'owner/repo' format")
+            cfg.updater.github_repo = repo
+        if "auto_update_enabled" in updates:
+            cfg.updater.auto_update_enabled = bool(updates["auto_update_enabled"])
+        if "auto_upgrade_chromium" in updates:
+            cfg.updater.auto_upgrade_chromium = bool(updates["auto_upgrade_chromium"])
+        if "check_hour_local" in updates:
+            cfg.updater.check_hour_local = int(updates["check_hour_local"]) % 24
+        self.save_config(cfg)
+        return cfg
+
+    def get_active_selectors(self) -> SelectorBundle:
+        return load_selectors(state_dir=self.state_dir)
+
+    def apply_selectors_override(self, raw: dict[str, Any]) -> SelectorBundle:
+        bundle = save_selectors_override(self.state_dir, raw)
+        self.whatsapp.reload_selectors(bundle)
+        return bundle
+
+    def reset_selectors_override(self) -> SelectorBundle:
+        bundle = clear_selectors_override(self.state_dir)
+        self.whatsapp.reload_selectors(bundle)
+        return bundle
 
     def trigger_update_apply_request(self) -> None:
         """Write atomic trigger file watched by systemd/root updater helper."""
@@ -388,6 +464,72 @@ def create_app(services: AppServices) -> Any:
             content={
                 "ok": True,
                 "message": "Update scheduled. The phone will update automatically if a newer version is ready.",
+            }
+        )
+
+    # --- Collapsed Advanced Configuration API ---
+    @app.get("/api/advanced/config")
+    async def api_get_advanced_config() -> dict[str, Any]:
+        return {
+            "config": services.config_store.load().to_dict(),
+            "blocklist": services.read_blocklist(),
+        }
+
+    @app.post("/api/advanced/config")
+    async def api_set_advanced_config(payload: dict[str, Any]) -> dict[str, Any]:
+        try:
+            cfg = services.update_advanced_config(payload)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"ok": True, "config": cfg.to_dict()}
+
+    @app.get("/api/advanced/selectors")
+    async def api_get_selectors() -> dict[str, Any]:
+        bundle = services.get_active_selectors()
+        return {"source": bundle.source, "selectors": bundle.to_dict()}
+
+    @app.post("/api/advanced/selectors")
+    async def api_set_selectors(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_selectors = payload.get("selectors", payload)
+        if not isinstance(raw_selectors, dict):
+            raise HTTPException(status_code=400, detail="Selectors payload must be a JSON object")
+        try:
+            bundle = services.apply_selectors_override(raw_selectors)
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "ok": True,
+            "source": bundle.source,
+            "message": "Selectors override saved and hot-reloaded immediately.",
+        }
+
+    @app.delete("/api/advanced/selectors")
+    async def api_reset_selectors() -> dict[str, Any]:
+        bundle = services.reset_selectors_override()
+        return {
+            "ok": True,
+            "source": bundle.source,
+            "selectors": bundle.to_dict(),
+            "message": "Reset to bundled selectors.json.",
+        }
+
+    @app.delete("/api/advanced/blocklist")
+    async def api_clear_blocklist() -> dict[str, Any]:
+        services.clear_blocklist()
+        return {"ok": True, "message": "Update blocklist cleared."}
+
+    @app.post("/api/advanced/reload-whatsapp")
+    async def api_reload_whatsapp() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot reload WhatsApp during an active call."},
+            )
+        reloaded = await services.whatsapp.reload_page()
+        return JSONResponse(
+            content={
+                "ok": reloaded,
+                "message": "WhatsApp Web reloaded." if reloaded else "Browser not connected.",
             }
         )
 

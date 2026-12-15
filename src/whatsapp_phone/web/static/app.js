@@ -11,6 +11,35 @@
     return data;
   }
 
+  let qrTabActive = false;
+  let waIsLinked = false;
+  let qrTimer = null;
+
+  function loadQrNow() {
+    if (waIsLinked) return;
+    const img = $("qr-img");
+    $("qr-msg").textContent = "Loading live QR code (auto-refreshes every 10s)...";
+    img.onload = () => {
+      img.classList.remove("hidden");
+      $("qr-msg").textContent = "Scan with WhatsApp -> Linked Devices -> Link a Device (auto-refreshes every 10s)";
+    };
+    img.onerror = () => {
+      img.classList.add("hidden");
+      $("qr-msg").textContent = "Waiting for QR code from WhatsApp Web...";
+    };
+    img.src = "/api/whatsapp/qr.png?t=" + Date.now();
+  }
+
+  function syncQrPolling() {
+    if (qrTabActive && !waIsLinked) {
+      loadQrNow();
+      if (!qrTimer) qrTimer = setInterval(loadQrNow, 10000);
+    } else if (qrTimer) {
+      clearInterval(qrTimer);
+      qrTimer = null;
+    }
+  }
+
   // Tabs
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -18,6 +47,8 @@
       document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
       btn.classList.add("active");
       $("tab-" + btn.dataset.tab).classList.add("active");
+      qrTabActive = btn.dataset.tab === "qr-code";
+      syncQrPolling();
     });
   });
 
@@ -40,11 +71,26 @@
       $("stat-handset-sub").textContent = s.handset.device_name || "Waiting for Cell2Jack";
 
       const waCard = $("card-wa");
-      waCard.className = "stat-card " + (s.whatsapp.linked ? "ok" : "warn");
-      $("stat-wa").textContent = s.whatsapp.linked ? "Linked & Ready" : "Needs Linking";
+      waIsLinked = Boolean(s.whatsapp.linked);
+      waCard.className = "stat-card " + (waIsLinked ? "ok" : "warn");
+      $("stat-wa").textContent = waIsLinked ? "Linked & Ready" : "Needs Linking";
       $("stat-wa-sub").textContent = s.call.state === "idle"
         ? (s.whatsapp.cdp_connected ? "Ready" : "Browser starting...")
         : ("Call: " + s.call.state + (s.call.peer_name ? " (" + s.call.peer_name + ")" : ""));
+
+      $("wa-linked-banner").classList.toggle("hidden", !waIsLinked);
+      $("wa-link-controls").classList.toggle("hidden", waIsLinked);
+      if (waIsLinked) syncQrPolling();
+
+      const warns = s.whatsapp.selector_warnings || [];
+      const warnBox = $("wa-selector-warn");
+      if (warns.length) {
+        warnBox.textContent = "WhatsApp UI warning: " + warns.join("; ");
+        warnBox.classList.remove("hidden");
+      } else {
+        warnBox.classList.add("hidden");
+      }
+      if ($("adv-sel-source")) $("adv-sel-source").textContent = s.whatsapp.selector_source || "bundled";
     } catch (_) {}
   }
 
@@ -119,20 +165,8 @@
     }
   });
 
-  // WhatsApp QR Code
-  $("btn-refresh-qr").addEventListener("click", () => {
-    const img = $("qr-img");
-    $("qr-msg").textContent = "Loading QR code...";
-    img.onload = () => {
-      img.classList.remove("hidden");
-      $("qr-msg").textContent = "Scan with WhatsApp -> Linked Devices -> Link a Device";
-    };
-    img.onerror = () => {
-      img.classList.add("hidden");
-      $("qr-msg").textContent = "QR code not available (WhatsApp may already be linked).";
-    };
-    img.src = "/api/whatsapp/qr.png?t=" + Date.now();
-  });
+  // WhatsApp QR Code (manual refresh trigger)
+  $("btn-refresh-qr").addEventListener("click", loadQrNow);
 
   // Country code & Audio
   $("country-form").addEventListener("submit", async (e) => {
@@ -243,6 +277,95 @@
       $("update-msg").textContent = res.message;
     } catch (err) {
       $("update-msg").textContent = err.message;
+    }
+  });
+
+  // Collapsed Advanced Configuration
+  async function loadSelectorsEditor() {
+    try {
+      const res = await api("/api/advanced/selectors");
+      $("adv-sel-source").textContent = res.source;
+      $("adv-selectors-json").value = JSON.stringify(res.selectors, null, 2);
+    } catch (err) {
+      $("adv-sel-msg").textContent = err.message;
+    }
+  }
+
+  $("advanced-drawer").addEventListener("toggle", () => {
+    if ($("advanced-drawer").open && !$("adv-selectors-json").value) {
+      loadSelectorsEditor();
+    }
+  });
+
+  $("advanced-config-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("adv-config-msg").textContent = "Saving...";
+    try {
+      await api("/api/advanced/config", {
+        method: "POST",
+        body: JSON.stringify({
+          sco_codec: $("adv-codec").value,
+          device_name_prefix: $("adv-bt-prefix").value,
+          paired_address: $("adv-bt-mac").value || null,
+          ring_cadence_sec: Number($("adv-ring-cadence").value),
+          reconnect_interval_sec: Number($("adv-bt-reconnect").value),
+          github_repo: $("adv-github-repo").value,
+          check_hour_local: Number($("adv-check-hour").value),
+          auto_update_enabled: $("adv-auto-update").checked,
+          auto_upgrade_chromium: $("adv-auto-chromium").checked,
+        }),
+      });
+      $("adv-config-msg").textContent = "Advanced settings saved.";
+      refreshStatus();
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-reload-wa").addEventListener("click", async () => {
+    $("adv-config-msg").textContent = "Reloading WhatsApp Web...";
+    try {
+      const res = await api("/api/advanced/reload-whatsapp", { method: "POST" });
+      $("adv-config-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-clear-blocklist").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/advanced/blocklist", { method: "DELETE" });
+      $("adv-config-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-load-selectors").addEventListener("click", loadSelectorsEditor);
+
+  $("btn-save-selectors").addEventListener("click", async () => {
+    $("adv-sel-msg").textContent = "Validating and applying...";
+    try {
+      const parsed = JSON.parse($("adv-selectors-json").value);
+      const res = await api("/api/advanced/selectors", {
+        method: "POST",
+        body: JSON.stringify({ selectors: parsed }),
+      });
+      $("adv-sel-source").textContent = res.source;
+      $("adv-sel-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-sel-msg").textContent = "Error: " + err.message;
+    }
+  });
+
+  $("btn-reset-selectors").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/advanced/selectors", { method: "DELETE" });
+      $("adv-sel-source").textContent = res.source;
+      $("adv-selectors-json").value = JSON.stringify(res.selectors, null, 2);
+      $("adv-sel-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-sel-msg").textContent = err.message;
     }
   });
 

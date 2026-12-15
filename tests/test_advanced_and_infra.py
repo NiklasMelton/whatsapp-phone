@@ -1,0 +1,160 @@
+"""Tests for infra.json manifest, selector overrides, and Advanced Web UI services."""
+
+from __future__ import annotations
+
+import asyncio
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from whatsapp_phone.audio import MockPromptPlayer
+from whatsapp_phone.config import ConfigStore
+from whatsapp_phone.hfp.mock_hfp import MockHFPBackend
+from whatsapp_phone.speed_dial import SpeedDialStore
+from whatsapp_phone.state_machine import CallOrchestrator
+from whatsapp_phone.updater.atomic_updater import AtomicUpdater, atomic_symlink_swap
+from whatsapp_phone.updater.infra_manager import (
+    InfraApplyResult,
+    InfraManifest,
+    apply_infra_manifest,
+    write_chromium_flags_env,
+)
+from whatsapp_phone.web.app import AppServices
+from whatsapp_phone.whatsapp.mock_whatsapp import MockWhatsAppController
+from whatsapp_phone.whatsapp.selectors import (
+    OVERRIDE_FILENAME,
+    load_selectors,
+)
+from whatsapp_phone.wifi.mock_wifi import MockWiFiManager
+
+
+def test_infra_manifest_loads_and_writes_chromium_flags(tmp_path: Path) -> None:
+    manifest = InfraManifest.load(Path(__file__).resolve().parents[1] / "infra.json")
+    assert manifest.schema_version >= 1
+    assert "chromium" in manifest.apt_ensure
+    assert "chromium" in manifest.apt_upgrade
+
+    env_file = tmp_path / "chromium-extra-flags.env"
+    changed1 = write_chromium_flags_env(("--disable-features=Foo", "--lang=en-IE"), env_file)
+    assert changed1 is True
+    assert "CHROMIUM_EXTRA_FLAGS=" in env_file.read_text(encoding="utf-8")
+    # Writing identical flags again reports no change
+    assert write_chromium_flags_env(("--disable-features=Foo", "--lang=en-IE"), env_file) is False
+
+    # apply_infra_manifest in non-apt test mode still succeeds cleanly
+    rel_dir = tmp_path / "rel"
+    rel_dir.mkdir()
+    (rel_dir / "infra.json").write_text(
+        '{"schema_version": 1, "chromium_extra_flags": ["--enable-logging"]}\n',
+        encoding="utf-8",
+    )
+    res = asyncio.run(
+        apply_infra_manifest(rel_dir, allow_apt_upgrades=False, chromium_env_path=env_file)
+    )
+    assert res.ok is True
+    assert res.browser_restart_needed is True
+
+
+def test_updater_runs_infra_upgrade_when_app_up_to_date_and_idle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        install_root = tmp_path / "opt"
+        state_dir = tmp_path / "state"
+        rel = install_root / "releases" / "0.1.0"
+        rel.mkdir(parents=True)
+        (rel / "VERSION").write_text("0.1.0\n", encoding="utf-8")
+        atomic_symlink_swap(install_root / "current", rel)
+
+        class _NoNewRelease:
+            async def fetch_latest_release(self) -> None:
+                return None
+
+            async def fetch_text(self, _u: str) -> str:
+                return ""
+
+            async def download_file(self, _u: str, dest: Path) -> Path:
+                return dest
+
+        infra_calls: list[tuple[Path, bool]] = []
+
+        async def _fake_infra(path: Path, allow_apt: bool) -> InfraApplyResult:
+            infra_calls.append((path, allow_apt))
+            return InfraApplyResult(ok=True, message="Chromium checked.")
+
+        async def _idle_health() -> dict[str, Any]:
+            return {"ok": True, "version": "0.1.0", "call_state": "idle", "busy_for_update": False}
+
+        updater = AtomicUpdater(
+            install_root=install_root,
+            state_dir=state_dir,
+            release_client=_NoNewRelease(),
+            health_checker=_idle_health,
+            infra_applier=_fake_infra,
+        )
+        outcome = await updater.check_and_apply()
+        assert outcome.status == "up_to_date"
+        assert len(infra_calls) == 1
+        assert infra_calls[0][1] is True
+
+    asyncio.run(_run())
+
+
+def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
+    cfg_store = ConfigStore(tmp_path)
+    cfg = cfg_store.load()
+    sd = SpeedDialStore(tmp_path)
+    hfp = MockHFPBackend()
+    wa = MockWhatsAppController()
+    prompts = MockPromptPlayer()
+    wifi = MockWiFiManager()
+    orch = CallOrchestrator(
+        config=cfg, speed_dial=sd, hfp=hfp, whatsapp=wa, prompts=prompts
+    )
+    services = AppServices(
+        config_store=cfg_store,
+        speed_dial=sd,
+        orchestrator=orch,
+        hfp=hfp,
+        whatsapp=wa,
+        prompts=prompts,
+        wifi=wifi,
+        state_dir=tmp_path,
+    )
+
+    # Advanced settings update
+    updated = services.update_advanced_config(
+        {
+            "sco_codec": "cvsd",
+            "paired_address": "aa:bb:cc:dd:ee:ff",
+            "ring_cadence_sec": 3.5,
+            "auto_upgrade_chromium": False,
+            "github_repo": "Niklasmelton/whatsapp-phone",
+        }
+    )
+    assert updated.audio.sco_codec == "cvsd"
+    assert updated.bluetooth.paired_address == "AA:BB:CC:DD:EE:FF"
+    assert updated.bluetooth.ring_cadence_sec == 3.5
+    assert updated.updater.auto_upgrade_chromium is False
+
+    with pytest.raises(ValueError, match="sco_codec"):
+        services.update_advanced_config({"sco_codec": "invalid"})
+
+    # Hot-reload selectors override
+    base = services.get_active_selectors().to_dict()
+    base["chat_and_dial"]["voice_call_button"] = ["button[data-custom='call']"]
+    bundle = services.apply_selectors_override(base)
+    assert bundle.source == "override"
+    assert wa.selectors.source == "override"
+    assert wa.selectors.chat_and_dial["voice_call_button"] == ("button[data-custom='call']",)
+    assert (tmp_path / OVERRIDE_FILENAME).is_file()
+
+    # Corrupted override falls back cleanly to bundled
+    (tmp_path / OVERRIDE_FILENAME).write_text("{broken", encoding="utf-8")
+    fallback = load_selectors(state_dir=tmp_path)
+    assert fallback.source == "bundled"
+
+    # Reset override restores bundled defaults
+    restored = services.reset_selectors_override()
+    assert restored.source == "bundled"
+    assert wa.selectors.source == "bundled"
+    assert not (tmp_path / OVERRIDE_FILENAME).exists()

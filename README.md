@@ -19,8 +19,11 @@ Turnkey, appliance-grade standalone Linux software stack for a **Raspberry Pi 4 
   - Supports both **8-character phone-number pairing code** and **live QR code** linking.
 - **Zero-SSH Wi-Fi Provisioning & Local Admin UI (`wifi/` + `web/`):**
   - Passwordless mobile-first UI at `http://whatsapp-phone.local` (port 80) or `WhatsAppPhone-Setup` captive portal (`192.168.4.1`) with automatic rollback to AP mode if Wi-Fi credentials fail.
-- **Atomic Auto-Updater (`updater/`):**
-  - Pulls GitHub Releases from `Niklasmelton/whatsapp-phone`, verifies SHA-256, never updates mid-call, swaps `/opt/whatsapp-phone/current` atomically, and auto-rolls back + blocklists broken releases on health-check failure.
+- **Atomic Auto-Updater (`updater/` + `infra.json`):**
+  - Pulls GitHub Releases from `Niklasmelton/whatsapp-phone`, verifies SHA-256, never updates mid-call, applies declarative Chromium/system package updates via [`infra.json`](infra.json), swaps `/opt/whatsapp-phone/current` atomically, and auto-rolls back + blocklists broken releases on health-check failure.
+- **WhatsApp Web UI Change Detection:**
+  - Externalized [`selectors.json`](selectors.json) with hot-reloadable on-device override (`selectors_override.json`) inside the collapsed **Advanced Configuration** Web UI drawer.
+  - Nightly GitHub Actions canary ([`.github/workflows/whatsapp-canary.yml`](.github/workflows/whatsapp-canary.yml)) verifies live `web.whatsapp.com` login/QR/phone-linking selectors daily, plus an optional authenticated burner-account check (`WHATSAPP_CANARY_PROFILE_B64` & `WHATSAPP_CANARY_TEST_PHONE` repository secrets, skipped automatically if unset).
 
 ## Running Tests Locally (macOS / Linux CI)
 

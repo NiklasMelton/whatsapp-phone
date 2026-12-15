@@ -8,6 +8,9 @@ from enum import StrEnum
 from typing import Protocol
 
 
+from whatsapp_phone.whatsapp.selectors import SelectorBundle
+
+
 class WhatsAppLinkState(StrEnum):
     DISCONNECTED = "disconnected"
     LOADING = "loading"
@@ -29,6 +32,8 @@ class WhatsAppStatus:
     link_state: WhatsAppLinkState
     cdp_connected: bool
     last_error: str | None = None
+    selector_source: str = "bundled"
+    selector_warnings: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,4 +101,12 @@ class WhatsAppController(Protocol):
 
     async def get_qr_code_png(self) -> bytes | None:
         """Capture current WhatsApp Web QR code PNG bytes for the Web UI."""
+        ...
+
+    def reload_selectors(self, bundle: SelectorBundle) -> None:
+        """Hot-reload externalized DOM selectors without restarting the service."""
+        ...
+
+    async def reload_page(self) -> bool:
+        """Safely reload the WhatsApp Web browser tab (maintenance / recovery)."""
         ...

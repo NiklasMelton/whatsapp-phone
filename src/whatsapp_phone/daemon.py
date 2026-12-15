@@ -59,7 +59,7 @@ async def run_daemon(
     else:
         logger.info("Starting whatsapp-phone appliance daemon (state_dir=%s)", resolved_state)
         hfp = BlueZHFPGateway(config.bluetooth, config.audio)
-        whatsapp = PlaywrightWhatsAppController(cdp_url=config.cdp_url)
+        whatsapp = PlaywrightWhatsAppController(cdp_url=config.cdp_url, state_dir=resolved_state)
         prompts = PipeWirePromptPlayer(config.audio)
         wifi = NetworkManagerWiFi(config.wifi, state_dir=resolved_state)
 

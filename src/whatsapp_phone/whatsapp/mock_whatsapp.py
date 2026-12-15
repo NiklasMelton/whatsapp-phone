@@ -17,6 +17,9 @@ from whatsapp_phone.whatsapp.interface import (
 )
 
 
+from whatsapp_phone.whatsapp.selectors import SelectorBundle, load_selectors
+
+
 class MockWhatsAppController:
     """Deterministic simulator for WhatsApp Web calling and linking flows."""
 
@@ -38,6 +41,9 @@ class MockWhatsAppController:
         self.active_call_peer: str | None = None
         self.pairing_code: str = "ABCD-1234"
         self.qr_png_bytes: bytes | None = b"\x89PNG\r\n\x1a\nmock-qr"
+        self.selectors: SelectorBundle = load_selectors()
+        self.selector_warnings: list[str] = []
+        self.reload_count: int = 0
 
     def set_event_callback(self, callback: WhatsAppEventCallback) -> None:
         self._callback = callback
@@ -52,7 +58,16 @@ class MockWhatsAppController:
         return WhatsAppStatus(
             link_state=self._link_state,
             cdp_connected=self._cdp_connected,
+            selector_source=self.selectors.source,
+            selector_warnings=tuple(self.selector_warnings),
         )
+
+    def reload_selectors(self, bundle: SelectorBundle) -> None:
+        self.selectors = bundle
+
+    async def reload_page(self) -> bool:
+        self.reload_count += 1
+        return True
 
     async def set_link_state(self, state: WhatsAppLinkState) -> None:
         self._link_state = state

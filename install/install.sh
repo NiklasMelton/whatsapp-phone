@@ -55,7 +55,7 @@ mkdir -p "${INSTALL_ROOT}/releases"
 rm -rf "${RELEASE_DIR}"
 mkdir -p "${RELEASE_DIR}"
 cp -r "${REPO_ROOT}/VERSION" "${REPO_ROOT}/pyproject.toml" "${REPO_ROOT}/README.md" \
-      "${REPO_ROOT}/selectors.json" "${REPO_ROOT}/src" "${REPO_ROOT}/native" \
+      "${REPO_ROOT}/selectors.json" "${REPO_ROOT}/infra.json" "${REPO_ROOT}/src" "${REPO_ROOT}/native" \
       "${REPO_ROOT}/install" "${REPO_ROOT}/scripts" "${RELEASE_DIR}/"
 mkdir -p "${RELEASE_DIR}/assets/prompts"
 if [[ -d "${REPO_ROOT}/assets/prompts" ]]; then

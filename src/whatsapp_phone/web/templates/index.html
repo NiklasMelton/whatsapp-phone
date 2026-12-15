@@ -35,33 +35,39 @@
     <!-- WhatsApp Linking -->
     <section class="card" id="section-link">
       <h2>Link WhatsApp Account</h2>
-      <p class="hint">
-        Link using the phone number on this very phone (easiest), or scan a QR code from another device.
-      </p>
-      <div class="tabs">
-        <button class="tab active" data-tab="pair-code">8-Digit Phone Code (Recommended)</button>
-        <button class="tab" data-tab="qr-code">Scan QR Code</button>
+      <div id="wa-linked-banner" class="linked-banner {{ '' if status.whatsapp.linked else 'hidden' }}">
+        WhatsApp is linked and ready for calls!
       </div>
-
-      <div class="tab-panel active" id="tab-pair-code">
-        <form id="pair-code-form" class="row-form">
-          <input type="tel" id="pair-phone" placeholder="e.g. 087 123 4567" autocomplete="tel" required>
-          <button type="submit" class="btn primary">Get 8-Character Code</button>
-        </form>
-        <div id="pair-code-result" class="code-box hidden"></div>
-        <ol class="steps">
-          <li>Open <strong>WhatsApp</strong> on your phone &rarr; <strong>Linked Devices</strong> &rarr; <strong>Link a Device</strong>.</li>
-          <li>Tap <strong>Link with phone number instead</strong> at the bottom.</li>
-          <li>Type the 8-character code shown above.</li>
-        </ol>
-      </div>
-
-      <div class="tab-panel" id="tab-qr-code">
-        <div class="qr-wrap">
-          <img id="qr-img" alt="WhatsApp QR Code" class="hidden">
-          <div id="qr-msg" class="hint">Tap below to load the current QR code.</div>
+      <div id="wa-selector-warn" class="warn-banner hidden"></div>
+      <div id="wa-link-controls" class="{{ 'hidden' if status.whatsapp.linked else '' }}">
+        <p class="hint">
+          Link using the phone number on this very phone (easiest), or scan a live QR code from another device.
+        </p>
+        <div class="tabs">
+          <button class="tab active" data-tab="pair-code">8-Digit Phone Code (Recommended)</button>
+          <button class="tab" data-tab="qr-code">Live QR Code</button>
         </div>
-        <button type="button" id="btn-refresh-qr" class="btn">Refresh QR Code</button>
+
+        <div class="tab-panel active" id="tab-pair-code">
+          <form id="pair-code-form" class="row-form">
+            <input type="tel" id="pair-phone" placeholder="e.g. 087 123 4567" autocomplete="tel" required>
+            <button type="submit" class="btn primary">Get 8-Character Code</button>
+          </form>
+          <div id="pair-code-result" class="code-box hidden"></div>
+          <ol class="steps">
+            <li>Open <strong>WhatsApp</strong> on your phone &rarr; <strong>Linked Devices</strong> &rarr; <strong>Link a Device</strong>.</li>
+            <li>Tap <strong>Link with phone number instead</strong> at the bottom.</li>
+            <li>Type the 8-character code shown above.</li>
+          </ol>
+        </div>
+
+        <div class="tab-panel" id="tab-qr-code">
+          <div class="qr-wrap">
+            <img id="qr-img" alt="WhatsApp QR Code" class="hidden">
+            <div id="qr-msg" class="hint">Loading live QR code (auto-refreshes every 10s)...</div>
+          </div>
+          <button type="button" id="btn-refresh-qr" class="btn">Refresh QR Now</button>
+        </div>
       </div>
     </section>
 
@@ -133,6 +139,69 @@
       <div id="update-msg" class="feedback"></div>
       <p class="hint small">Handset codes: dial <strong>*0#</strong> to hear IP address, dial <strong>**999#</strong> to restart Wi-Fi setup hotspot.</p>
     </section>
+
+    <!-- Collapsed Advanced Configuration (hidden by default for non-tech users) -->
+    <details class="card advanced-drawer" id="advanced-drawer">
+      <summary>Advanced Configuration (Technical)</summary>
+      <div class="advanced-body">
+        <p class="hint">Tune Bluetooth/SCO audio, updates, or hot-patch WhatsApp Web selectors without a full software release.</p>
+
+        <form id="advanced-config-form" class="stack-form">
+          <div class="adv-grid">
+            <label>SCO Audio Codec
+              <select id="adv-codec">
+                <option value="auto" {{ "selected" if status.settings.sco_codec == "auto" else "" }}>Auto (mSBC with CVSD fallback)</option>
+                <option value="msbc" {{ "selected" if status.settings.sco_codec == "msbc" else "" }}>mSBC (16 kHz Wideband)</option>
+                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband)</option>
+              </select>
+            </label>
+            <label>Cell2Jack Name Prefix
+              <input type="text" id="adv-bt-prefix" value="{{ status.settings.device_name_prefix }}">
+            </label>
+            <label>Pinned BT MAC (optional)
+              <input type="text" id="adv-bt-mac" placeholder="AA:BB:CC:DD:EE:FF" value="{{ status.settings.paired_address or '' }}">
+            </label>
+            <label>Ring Cadence (sec)
+              <input type="number" step="0.5" min="1" max="15" id="adv-ring-cadence" value="{{ status.settings.ring_cadence_sec }}">
+            </label>
+            <label>BT Reconnect Interval (sec)
+              <input type="number" step="1" min="2" max="60" id="adv-bt-reconnect" value="{{ status.settings.reconnect_interval_sec }}">
+            </label>
+            <label>GitHub Releases Repo
+              <input type="text" id="adv-github-repo" value="{{ status.settings.github_repo }}">
+            </label>
+            <label>Auto-Update Hour (0-23)
+              <input type="number" min="0" max="23" id="adv-check-hour" value="{{ status.settings.check_hour_local }}">
+            </label>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="adv-auto-update" {{ "checked" if status.settings.auto_update_enabled else "" }}>
+            Enable overnight automatic app updates
+          </label>
+          <label class="checkbox-row">
+            <input type="checkbox" id="adv-auto-chromium" {{ "checked" if status.settings.auto_upgrade_chromium else "" }}>
+            Enable call-idle Chromium &amp; system package security updates
+          </label>
+          <div class="btn-row">
+            <button type="submit" class="btn primary">Save Advanced Settings</button>
+            <button type="button" id="btn-reload-wa" class="btn">Reload WhatsApp Web</button>
+            <button type="button" id="btn-clear-blocklist" class="btn">Clear Update Blocklist</button>
+          </div>
+          <div id="adv-config-msg" class="feedback"></div>
+        </form>
+
+        <hr class="divider">
+        <h3>WhatsApp Web Selectors Override (<span id="adv-sel-source">{{ status.whatsapp.selector_source }}</span>)</h3>
+        <p class="hint">Hot-reloads immediately into the running WhatsApp controller without restarting.</p>
+        <textarea id="adv-selectors-json" rows="10" spellcheck="false" class="code-editor"></textarea>
+        <div class="btn-row">
+          <button type="button" id="btn-load-selectors" class="btn">Load Current JSON</button>
+          <button type="button" id="btn-save-selectors" class="btn primary">Save &amp; Hot-Reload Selectors</button>
+          <button type="button" id="btn-reset-selectors" class="btn danger">Reset to Bundled Defaults</button>
+        </div>
+        <div id="adv-sel-msg" class="feedback"></div>
+      </div>
+    </details>
   </main>
 
   <script src="/static/app.js"></script>

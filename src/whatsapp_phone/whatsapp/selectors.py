@@ -1,4 +1,4 @@
-"""Schema-validated loader for externalized WhatsApp Web DOM selectors."""
+"""Schema-validated loader and hot-override manager for WhatsApp Web DOM selectors."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from whatsapp_phone.config import atomic_write_json
+
+OVERRIDE_FILENAME = "selectors_override.json"
 
 
 @dataclass(frozen=True, slots=True)
@@ -17,22 +21,30 @@ class SelectorBundle:
     linking_phone_number: dict[str, tuple[str, ...]]
     chat_and_dial: dict[str, tuple[str, ...]]
     call_controls: dict[str, tuple[str, ...]]
+    source: str = "bundled"  # "bundled" | "override"
 
     def send_url(self, e164_phone: str) -> str:
         digits = "".join(ch for ch in e164_phone if ch.isdigit())
         template = self.urls.get("send_phone", "https://web.whatsapp.com/send?phone={phone_digits}")
         return template.format(phone_digits=digits)
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "schema_version": self.schema_version,
+            "updated_at": self.updated_at,
+            "urls": dict(self.urls),
+            "app_state": {k: list(v) for k, v in self.app_state.items()},
+            "linking_phone_number": {k: list(v) for k, v in self.linking_phone_number.items()},
+            "chat_and_dial": {k: list(v) for k, v in self.chat_and_dial.items()},
+            "call_controls": {k: list(v) for k, v in self.call_controls.items()},
+        }
+
 
 def default_selectors_path() -> Path:
     return Path(__file__).resolve().parents[3] / "selectors.json"
 
 
-def load_selectors(path: Path | str | None = None) -> SelectorBundle:
-    """Load and validate selectors.json."""
-    target = Path(path) if path is not None else default_selectors_path()
-    raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-
+def parse_selectors_dict(raw: dict[str, Any], *, source: str = "bundled") -> SelectorBundle:
     schema_version = int(raw.get("schema_version", 0))
     if schema_version < 1:
         raise ValueError(f"Unsupported selectors.json schema_version: {schema_version}")
@@ -61,4 +73,41 @@ def load_selectors(path: Path | str | None = None) -> SelectorBundle:
         linking_phone_number=_group("linking_phone_number"),
         chat_and_dial=_group("chat_and_dial"),
         call_controls=_group("call_controls"),
+        source=source,
     )
+
+
+def load_selectors(
+    path: Path | str | None = None,
+    *,
+    state_dir: Path | str | None = None,
+) -> SelectorBundle:
+    """Load selectors, preferring a valid `<state_dir>/selectors_override.json` if present."""
+    if state_dir is not None:
+        override_path = Path(state_dir) / OVERRIDE_FILENAME
+        if override_path.is_file():
+            try:
+                raw_override: dict[str, Any] = json.loads(override_path.read_text(encoding="utf-8"))
+                return parse_selectors_dict(raw_override, source="override")
+            except (OSError, json.JSONDecodeError, ValueError):
+                # Never break calling due to a corrupted override; fall back to bundled
+                pass
+
+    target = Path(path) if path is not None else default_selectors_path()
+    raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+    return parse_selectors_dict(raw, source="bundled")
+
+
+def save_selectors_override(state_dir: Path | str, raw: dict[str, Any]) -> SelectorBundle:
+    """Validate and atomically save `<state_dir>/selectors_override.json`."""
+    bundle = parse_selectors_dict(raw, source="override")
+    override_path = Path(state_dir) / OVERRIDE_FILENAME
+    atomic_write_json(override_path, bundle.to_dict())
+    return bundle
+
+
+def clear_selectors_override(state_dir: Path | str) -> SelectorBundle:
+    """Remove any local override and return the bundled selectors."""
+    override_path = Path(state_dir) / OVERRIDE_FILENAME
+    override_path.unlink(missing_ok=True)
+    return load_selectors()

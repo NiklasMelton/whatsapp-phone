@@ -1,0 +1,59 @@
+name: WhatsApp Web Selector Canary
+
+on:
+  schedule:
+    # Daily at 06:00 UTC to catch Meta WhatsApp Web DOM changes early
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+jobs:
+  unauthenticated-selectors:
+    name: Login & Pairing Selectors (No Account Needed)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package & Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          playwright install --with-deps chromium
+      - name: Verify live WhatsApp Web linking selectors
+        run: python3 scripts/whatsapp_canary.py --mode unauthenticated
+
+  authenticated-burner-selectors:
+    name: Burner Account Chat & Call Selectors (Optional)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check optional burner session secret
+        id: check_secret
+        env:
+          BURNER_PROFILE_B64: ${{ secrets.WHATSAPP_CANARY_PROFILE_B64 }}
+        run: |
+          if [ -z "${BURNER_PROFILE_B64}" ]; then
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "WHATSAPP_CANARY_PROFILE_B64 secret is not configured; skipping authenticated burner check."
+          else
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          fi
+      - name: Install package & Playwright Chromium
+        if: steps.check_secret.outputs.configured == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+          playwright install --with-deps chromium
+      - name: Restore burner Chrome profile and verify post-login selectors
+        if: steps.check_secret.outputs.configured == 'true'
+        env:
+          BURNER_PROFILE_B64: ${{ secrets.WHATSAPP_CANARY_PROFILE_B64 }}
+          WHATSAPP_CANARY_TEST_PHONE: ${{ secrets.WHATSAPP_CANARY_TEST_PHONE }}
+        run: |
+          mkdir -p /tmp/burner-profile
+          printf '%s' "${BURNER_PROFILE_B64}" | base64 -d | tar -xzf - -C /tmp/burner-profile
+          python3 scripts/whatsapp_canary.py --mode authenticated --profile-dir /tmp/burner-profile
+      - name: Clean up burner profile
+        if: always() && steps.check_secret.outputs.configured == 'true'
+        run: rm -rf /tmp/burner-profile

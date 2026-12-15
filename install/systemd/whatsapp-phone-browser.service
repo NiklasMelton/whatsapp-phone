@@ -10,8 +10,9 @@ Group=whatsapp-phone
 Environment=DISPLAY=:99
 Environment=XDG_RUNTIME_DIR=/run/user/%U
 Environment=PULSE_SERVER=unix:/run/user/%U/pulse/native
+EnvironmentFile=-/etc/whatsapp-phone/chromium-extra-flags.env
 ExecStartPre=/bin/mkdir -p /var/lib/whatsapp-phone/chrome-profile /tmp/whatsapp-phone-chrome-cache
-ExecStart=/usr/bin/chromium \
+ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   --no-first-run \
   --no-default-browser-check \
   --disable-dev-shm-usage \
@@ -26,7 +27,8 @@ ExecStart=/usr/bin/chromium \
   --user-data-dir=/var/lib/whatsapp-phone/chrome-profile \
   --disk-cache-dir=/tmp/whatsapp-phone-chrome-cache \
   --window-size=1280,800 \
-  https://web.whatsapp.com/
+  ${CHROMIUM_EXTRA_FLAGS} \
+  https://web.whatsapp.com/'
 Restart=always
 RestartSec=5
 MemoryMax=2G

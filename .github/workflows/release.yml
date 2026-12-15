@@ -44,7 +44,7 @@ jobs:
           echo "${VERSION}" > VERSION
           PKG_DIR="whatsapp-phone-${VERSION}"
           mkdir -p "dist/${PKG_DIR}"
-          cp -r VERSION pyproject.toml README.md selectors.json src assets native install scripts "dist/${PKG_DIR}/"
+          cp -r VERSION pyproject.toml README.md selectors.json infra.json src assets native install scripts "dist/${PKG_DIR}/"
           tar -C dist -czf "dist/whatsapp-phone-${VERSION}.tar.gz" "${PKG_DIR}"
           (cd dist && sha256sum "whatsapp-phone-${VERSION}.tar.gz" > SHA256SUMS)
           cat dist/SHA256SUMS
