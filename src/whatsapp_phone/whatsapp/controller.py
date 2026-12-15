@@ -73,6 +73,10 @@ _OBSERVER_JS = r"""
       const nowActive = Boolean(queryFirst(selectors.active_call_markers));
       if (!nowActive && typeof window.__wpCallEvent === 'function') {
         window.__wpCallEvent({ type: 'ended', reason: 'missed_or_cancelled' });
+        return;
+      }
+      if (nowActive) {
+        lastCallActive = true;
       }
     }
 

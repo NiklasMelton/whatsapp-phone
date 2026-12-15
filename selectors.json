@@ -82,37 +82,46 @@
   },
   "call_controls": {
     "incoming_call_banner": [
+      "button[aria-label='Accept']",
       "[data-testid='incoming-call-banner']",
       "div[aria-label*='Incoming voice call']",
       "div[aria-label*='Incoming call']"
     ],
     "incoming_caller_name": [
+      "[data-testid='voip-call-participant-info-name']",
       "[data-testid='incoming-call-banner'] span[dir='auto']",
       "div[aria-label*='Incoming'] span[dir='auto']"
     ],
     "accept_call_button": [
+      "button[aria-label='Accept']",
       "button[aria-label*='Accept']",
       "div[role='button'][aria-label*='Accept']",
       "button[title*='Accept']"
     ],
     "decline_call_button": [
+      "button[aria-label='Decline']",
       "button[aria-label*='Decline']",
       "button[aria-label*='Reject']",
       "div[role='button'][aria-label*='Decline']"
     ],
     "end_call_button": [
+      "button[aria-label='End call']",
       "button[aria-label*='End call']",
+      "button[aria-label*='Leave call']",
       "button[aria-label*='Hang up']",
       "div[role='button'][aria-label*='End call']",
       "span[data-icon='end-call']"
     ],
     "mute_call_button": [
+      "button[data-testid='mic-mute']",
       "button[aria-label*='Mute']",
       "button[aria-label*='Unmute']",
       "div[role='button'][aria-label*='Mute']"
     ],
     "active_call_markers": [
+      "[data-testid='voip-container-audio-call']",
       "button[aria-label*='End call']",
+      "button[aria-label*='Leave call']",
       "div[aria-label*='Voice call']",
       "[data-testid='call-window']"
     ]
