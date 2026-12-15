@@ -32,6 +32,27 @@ from whatsapp_phone.whatsapp.selectors import (
 )
 from whatsapp_phone.wifi.manager import WiFiManager, wifi_connect_result_to_dict
 
+try:
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import (
+        HTMLResponse,
+        JSONResponse,
+        RedirectResponse,
+        Response,
+    )
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.templating import Jinja2Templates
+except ImportError:  # pragma: no cover - optional when running core-only unit tests
+    FastAPI = Any  # type: ignore[misc, assignment]
+    HTTPException = Exception  # type: ignore[misc, assignment]
+    Request = Any  # type: ignore[misc, assignment]
+    HTMLResponse = Any  # type: ignore[misc, assignment]
+    JSONResponse = Any  # type: ignore[misc, assignment]
+    RedirectResponse = Any  # type: ignore[misc, assignment]
+    Response = Any  # type: ignore[misc, assignment]
+    StaticFiles = Any  # type: ignore[misc, assignment]
+    Jinja2Templates = Any  # type: ignore[misc, assignment]
+
 logger = logging.getLogger(__name__)
 
 _WEB_DIR = Path(__file__).resolve().parent
@@ -256,16 +277,6 @@ def _collect_recent_logs() -> str:
 
 def create_app(services: AppServices) -> Any:
     """Create the FastAPI application wired to AppServices."""
-    from fastapi import FastAPI, HTTPException, Request
-    from fastapi.responses import (
-        HTMLResponse,
-        JSONResponse,
-        RedirectResponse,
-        Response,
-    )
-    from fastapi.staticfiles import StaticFiles
-    from fastapi.templating import Jinja2Templates
-
     app = FastAPI(title="WhatsApp Phone", version=get_version())
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
