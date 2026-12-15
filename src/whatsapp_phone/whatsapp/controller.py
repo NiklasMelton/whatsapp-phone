@@ -373,25 +373,36 @@ class PlaywrightWhatsAppController:
         t0 = asyncio.get_running_loop().time()
         async with self._nav_lock:
             try:
+                await self._dismiss_blocking_overlays()
+
                 # 1. Instant path (~0.1s): chat for this exact number is already open
-                if await self._try_click_already_open_chat(e164_phone):
-                    dt = asyncio.get_running_loop().time() - t0
-                    logger.info(
-                        "Placed WhatsApp voice call to %s in %.2fs (same_chat)",
-                        e164_phone,
-                        dt,
-                    )
-                    return CallAttemptResult.RINGING
+                try:
+                    if await self._try_click_already_open_chat(e164_phone):
+                        dt = asyncio.get_running_loop().time() - t0
+                        logger.info(
+                            "Placed WhatsApp voice call to %s in %.2fs (same_chat)",
+                            e164_phone,
+                            dt,
+                        )
+                        return CallAttemptResult.RINGING
+                except Exception as exc:
+                    logger.warning("same_chat fast dial failed (%s); trying New chat", exc)
 
                 # 2. Fast in-SPA path (~1-2s): open via New chat search without reloading page
-                if await self._try_fast_new_chat_dial(e164_phone):
-                    dt = asyncio.get_running_loop().time() - t0
-                    logger.info(
-                        "Placed WhatsApp voice call to %s in %.2fs (fast_new_chat)",
-                        e164_phone,
-                        dt,
+                try:
+                    if await self._try_fast_new_chat_dial(e164_phone):
+                        dt = asyncio.get_running_loop().time() - t0
+                        logger.info(
+                            "Placed WhatsApp voice call to %s in %.2fs (fast_new_chat)",
+                            e164_phone,
+                            dt,
+                        )
+                        return CallAttemptResult.RINGING
+                except Exception as exc:
+                    logger.warning(
+                        "fast_new_chat dial failed (%s); falling back to URL dial", exc
                     )
-                    return CallAttemptResult.RINGING
+                    await self._close_new_chat_drawer()
 
                 # 3. Authoritative fallback (~8-10s): full URL navigation
                 #    Handles unsaved/invalid numbers and survives New Chat UI changes.
@@ -424,6 +435,47 @@ class PlaywrightWhatsAppController:
         if nux is not None:
             with contextlib.suppress(Exception):
                 await nux.click(timeout=1000)
+
+    async def _dismiss_blocking_overlays(self) -> None:
+        """Clear non-call WhatsApp modal overlays (e.g. NUX / promo dialogs) before clicking."""
+        if self._page is None:
+            return
+        await self._dismiss_nux_if_present()
+
+        overlay = self._page.locator("[data-wds-dialog-overlay='true']").first
+        try:
+            if not await overlay.is_visible(timeout=150):
+                return
+        except Exception:
+            return
+
+        # Never dismiss an incoming/active call UI overlay
+        if await self._first_visible(
+            self.selectors.call_controls.get("accept_call_button", ()), timeout_ms=150
+        ) or await self._first_visible(
+            self.selectors.call_controls.get("active_call_markers", ()), timeout_ms=150
+        ):
+            return
+
+        logger.info("Dismissing blocking WhatsApp dialog overlay before dialing")
+        dismiss_sels = (
+            "[data-wds-dialog-overlay='true'] button[aria-label='Close']",
+            "[data-wds-dialog-overlay='true'] button:has-text('Continue')",
+            "[data-wds-dialog-overlay='true'] button:has-text('OK')",
+            "[data-wds-dialog-overlay='true'] button:has-text('Not now')",
+            "[data-wds-dialog-overlay='true'] button:has-text('Cancel')",
+            "[data-wds-dialog-overlay='true'] button[tabindex='-1'][aria-hidden='true']",
+        )
+        btn = await self._first_visible(dismiss_sels, timeout_ms=400)
+        if btn is not None:
+            with contextlib.suppress(Exception):
+                await btn.click(force=True, timeout=1000)
+                await asyncio.sleep(0.15)
+                return
+
+        with contextlib.suppress(Exception):
+            await self._page.keyboard.press("Escape")
+            await asyncio.sleep(0.15)
 
     async def _try_click_already_open_chat(self, e164_phone: str) -> bool:
         if (
@@ -550,7 +602,7 @@ class PlaywrightWhatsAppController:
                 or _digits_only(cur_title) == _digits_only(e164_phone)
             )
             if drawer_still_open is None and title_matches:
-                await self._dismiss_nux_if_present()
+                await self._dismiss_blocking_overlays()
                 call_btn = await self._first_visible(
                     self.selectors.chat_and_dial.get("voice_call_button", ()),
                     timeout_ms=400,
@@ -574,7 +626,7 @@ class PlaywrightWhatsAppController:
 
         deadline = asyncio.get_running_loop().time() + 30.0
         while asyncio.get_running_loop().time() < deadline:
-            await self._dismiss_nux_if_present()
+            await self._dismiss_blocking_overlays()
 
             invalid = await self._first_visible(
                 self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
