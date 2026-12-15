@@ -137,7 +137,7 @@ class BlueZHFPGateway:
             "Version": Variant("q", 0x0107),
             "Features": Variant("q", 0x002F),
             "AutoConnect": Variant("b", True),
-            "RequireAuthentication": Variant("b", False),
+            "RequireAuthentication": Variant("b", True),
             "RequireAuthorization": Variant("b", False),
         }
         await profile_mgr.call_register_profile(PROFILE_OBJECT_PATH, HFP_AG_UUID, options)
@@ -308,7 +308,7 @@ class BlueZHFPGateway:
                 self._device_address = addr
                 return
             except Exception as exc:
-                logger.debug("ConnectProfile(HFP) to %s failed: %s", addr, exc)
+                logger.warning("ConnectProfile(HFP) to %s failed: %s", addr, exc)
                 with contextlib.suppress(Exception):
                     await dev_iface.call_connect()
                     self._device_name = name
@@ -545,10 +545,27 @@ class BlueZHFPGateway:
                 await asyncio.wait_for(dev.call_pair(), timeout=25.0)
 
             await props.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
+            # Give Cell2Jack a moment to settle or initiate HFP AG connection itself
+            await asyncio.sleep(1.5)
+            if self._rfcomm_sock is not None and self._device_address == target_addr:
+                return True, f"Paired and connected to {dev_name} ({target_addr})."
+
             logger.info("Connecting HFP profile to %s (%s)", dev_name, target_addr)
-            try:
-                await asyncio.wait_for(dev.call_connect_profile(HFP_HF_UUID), timeout=15.0)
-            except Exception:
+            last_err: Exception | None = None
+            for attempt in range(2):
+                try:
+                    await asyncio.wait_for(dev.call_connect_profile(HFP_HF_UUID), timeout=15.0)
+                    last_err = None
+                    break
+                except Exception as exc:
+                    last_err = exc
+                    if self._rfcomm_sock is not None and self._device_address == target_addr:
+                        last_err = None
+                        break
+                    if attempt == 0:
+                        await asyncio.sleep(2.0)
+
+            if last_err is not None:
                 await asyncio.wait_for(dev.call_connect(), timeout=15.0)
             self._device_name = dev_name
             self._device_address = target_addr
