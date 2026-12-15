@@ -94,6 +94,132 @@
     } catch (_) {}
   }
 
+  // Bluetooth Cell2Jack Pairing (Main card hidden once paired; Forget lives in Advanced drawer)
+  function renderBtDevices(devices, hasPairedFlag) {
+    const pairedDevices = devices.filter((d) => d.paired);
+    const hasPaired = typeof hasPairedFlag === "boolean" ? hasPairedFlag : pairedDevices.length > 0;
+
+    // Hide pairing section completely when already paired
+    $("section-bluetooth").classList.toggle("hidden", hasPaired);
+
+    // Main pairing card: only show unpaired / discoverable devices to Pair & Connect
+    const list = $("bt-device-list");
+    list.innerHTML = "";
+    const candidates = devices.filter((d) => !d.paired);
+    if (!hasPaired) {
+      if (!candidates.length) {
+        list.innerHTML = '<div class="hint">Put Cell2Jack in pairing mode and tap Scan for Cell2Jack.</div>';
+      } else {
+        candidates.forEach((d) => {
+          const div = document.createElement("div");
+          div.className = "list-item";
+          const badge = d.is_cell2jack ? "Cell2Jack Found" : "Nearby";
+          const rssiText = d.rssi !== null && d.rssi !== undefined ? ` (${d.rssi} dBm)` : "";
+          div.innerHTML = `
+            <div>
+              <span class="sd-key-pill">${badge}</span>
+              <strong>${d.name}</strong>
+              <div class="stat-sub">${d.address}${rssiText}</div>
+            </div>
+            <button class="btn primary" data-bt-pair="${d.address}">Pair &amp; Connect</button>
+          `;
+          list.appendChild(div);
+        });
+      }
+    }
+
+    // Advanced drawer: show paired devices with Forget button only
+    const advList = $("adv-bt-paired-list");
+    if (advList) {
+      advList.innerHTML = "";
+      if (!pairedDevices.length) {
+        advList.innerHTML = '<div class="hint">No Bluetooth adapter currently paired.</div>';
+      } else {
+        pairedDevices.forEach((d) => {
+          const div = document.createElement("div");
+          div.className = "list-item";
+          const stateText = d.connected ? "Connected" : "Paired (idle)";
+          div.innerHTML = `
+            <div>
+              <span class="sd-key-pill">${stateText}</span>
+              <strong>${d.name}</strong>
+              <div class="stat-sub">${d.address}</div>
+            </div>
+            <button class="btn danger" data-bt-forget="${d.address}">Forget Bluetooth</button>
+          `;
+          advList.appendChild(div);
+        });
+      }
+    }
+
+    list.querySelectorAll("[data-bt-pair]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const addr = btn.dataset.btPair;
+        $("bt-msg").textContent = `Pairing and connecting to ${addr} (up to 25s)...`;
+        try {
+          const res = await api("/api/bluetooth/pair", {
+            method: "POST",
+            body: JSON.stringify({ address: addr }),
+          });
+          $("bt-msg").textContent = res.message;
+          await loadBtDevices();
+          refreshStatus();
+        } catch (err) {
+          $("bt-msg").textContent = err.message;
+        }
+      });
+    });
+
+    if (advList) {
+      advList.querySelectorAll("[data-bt-forget]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const addr = btn.dataset.btForget;
+          if (!confirm(`Forget paired Bluetooth device ${addr}? You will need to pair it again.`)) {
+            return;
+          }
+          $("adv-conn-msg").textContent = `Forgetting ${addr}...`;
+          try {
+            const res = await api("/api/bluetooth/" + encodeURIComponent(addr), { method: "DELETE" });
+            $("adv-conn-msg").textContent = res.message;
+            await loadBtDevices();
+            refreshStatus();
+          } catch (err) {
+            $("adv-conn-msg").textContent = err.message;
+          }
+        });
+      });
+    }
+  }
+
+  async function loadBtDevices() {
+    try {
+      const res = await api("/api/bluetooth/devices");
+      renderBtDevices(res.devices || [], res.has_paired);
+    } catch (_) {}
+  }
+
+  $("btn-bt-scan").addEventListener("click", async () => {
+    const btn = $("btn-bt-scan");
+    btn.disabled = true;
+    $("bt-msg").textContent = "Scanning for nearby Bluetooth adapters (8 seconds)...";
+    try {
+      const res = await api("/api/bluetooth/scan", {
+        method: "POST",
+        body: JSON.stringify({ duration_sec: 8 }),
+      });
+      const devices = res.devices || [];
+      renderBtDevices(devices, res.has_paired);
+      const foundC2J = devices.filter((d) => !d.paired && d.is_cell2jack).length;
+      $("bt-msg").textContent = foundC2J
+        ? `Found ${foundC2J} Cell2Jack adapter(s)! Tap Pair & Connect below.`
+        : `Scan complete (${devices.filter((d) => !d.paired).length} device(s) found).`;
+    } catch (err) {
+      $("bt-msg").textContent = err.message;
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
   // Speed Dial
   async function loadSpeedDial() {
     try {
@@ -292,8 +418,9 @@
   }
 
   $("advanced-drawer").addEventListener("toggle", () => {
-    if ($("advanced-drawer").open && !$("adv-selectors-json").value) {
-      loadSelectorsEditor();
+    if ($("advanced-drawer").open) {
+      loadBtDevices();
+      if (!$("adv-selectors-json").value) loadSelectorsEditor();
     }
   });
 
@@ -341,6 +468,19 @@
     }
   });
 
+  $("btn-forget-wifi").addEventListener("click", async () => {
+    if (!confirm("Forget saved Wi-Fi and start the WhatsAppPhone-Setup hotspot? You will disconnect from this page and need to join WhatsAppPhone-Setup Wi-Fi.")) {
+      return;
+    }
+    $("adv-conn-msg").textContent = "Forgetting saved Wi-Fi and starting setup hotspot...";
+    try {
+      const res = await api("/api/wifi/forget", { method: "POST" });
+      $("adv-conn-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-conn-msg").textContent = err.message;
+    }
+  });
+
   $("btn-load-selectors").addEventListener("click", loadSelectorsEditor);
 
   $("btn-save-selectors").addEventListener("click", async () => {
@@ -370,6 +510,7 @@
   });
 
   refreshStatus();
+  loadBtDevices();
   loadSpeedDial();
   setInterval(refreshStatus, 3000);
 })();

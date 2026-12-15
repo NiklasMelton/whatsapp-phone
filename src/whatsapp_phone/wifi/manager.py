@@ -58,6 +58,10 @@ class WiFiManager(Protocol):
     async def connect_with_rollback(self, ssid: str, password: str) -> WiFiConnectResult:
         ...
 
+    async def forget_wifi_and_start_ap(self) -> WiFiStatus:
+        """Delete saved Wi-Fi connection(s) and start WhatsAppPhone-Setup captive portal AP."""
+        ...
+
 
 class NetworkManagerWiFi:
     """Manages Wi-Fi via nmcli + dnsmasq on Raspberry Pi OS.
@@ -179,6 +183,27 @@ class NetworkManagerWiFi:
                 message=str(reply.get("message", "")),
             )
         return await self.connect_with_rollback_privileged(ssid, password)
+
+    async def forget_wifi_and_start_ap(self) -> WiFiStatus:
+        if os.geteuid() != 0:
+            await self._delegate_to_watchdog({"action": "forget_wifi"}, timeout_sec=25.0)
+            return await self.refresh_status()
+        return await self.forget_wifi_and_start_ap_privileged()
+
+    async def forget_wifi_and_start_ap_privileged(self) -> WiFiStatus:
+        """Root-only: delete all saved Wi-Fi client profiles and start setup AP."""
+        logger.warning("Forgetting saved Wi-Fi connection(s) and starting setup AP")
+        rc, out, _ = await _run_cmd("nmcli", "-t", "-f", "NAME,TYPE", "con", "show")
+        if rc == 0:
+            for line in out.splitlines():
+                parts = line.rsplit(":", 1)
+                if len(parts) != 2:
+                    continue
+                name, conn_type = parts[0].strip(), parts[1].strip()
+                if conn_type == "802-11-wireless" and name and name != self.AP_CONNECTION_NAME:
+                    logger.info("Deleting saved Wi-Fi profile %r", name)
+                    await _run_cmd("nmcli", "con", "delete", name)
+        return await self.start_ap_mode_privileged()
 
     async def start_ap_mode_privileged(self) -> WiFiStatus:
         """Root-only: bring up WhatsAppPhone-Setup AP (192.168.4.1) + captive portal dnsmasq."""

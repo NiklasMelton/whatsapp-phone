@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_phone.config import AudioConfig, BluetoothConfig
+from whatsapp_phone.paths import resolve_release_root
 from whatsapp_phone.hfp.at_parser import (
     ActiveCallSnapshot,
     CallSetupState,
@@ -21,12 +22,17 @@ from whatsapp_phone.hfp.at_parser import (
     HFPEvent,
     ScoRequestedEvent,
 )
-from whatsapp_phone.hfp.interface import HandsetStatus, HFPEventCallback
+from whatsapp_phone.hfp.interface import (
+    BluetoothDeviceInfo,
+    HandsetStatus,
+    HFPEventCallback,
+)
 
 logger = logging.getLogger(__name__)
 
 HFP_AG_UUID = "0000111f-0000-1000-8000-00805f9b34fb"
 PROFILE_OBJECT_PATH = "/com/whatsappphone/hfp_ag"
+AGENT_OBJECT_PATH = "/com/whatsappphone/bt_agent"
 BLUEZ_BUS_NAME = "org.bluez"
 
 
@@ -63,6 +69,7 @@ class BlueZHFPGateway:
 
         self._ring_task: asyncio.Task[None] | None = None
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._scan_lock = asyncio.Lock()
         self._running = False
         self._loop: asyncio.AbstractEventLoop | None = None
 
@@ -73,7 +80,7 @@ class BlueZHFPGateway:
         env_path = os.environ.get("WP_SCO_BRIDGE_BIN")
         if env_path:
             return Path(env_path)
-        repo_bin = Path(__file__).resolve().parents[3] / "native" / "sco_bridge" / "wp-sco-bridge"
+        repo_bin = resolve_release_root(__file__) / "native" / "sco_bridge" / "wp-sco-bridge"
         if repo_bin.is_file():
             return repo_bin
         found = shutil.which("wp-sco-bridge")
@@ -135,8 +142,70 @@ class BlueZHFPGateway:
 
         self._bus.export(PROFILE_OBJECT_PATH, _BlueZProfile1())
 
+        class _HeadlessPairingAgent(ServiceInterface):  # type: ignore[misc]
+            """Auto-accepts Just Works / PIN 0000 pairing for headless Cell2Jack setup."""
+
+            def __init__(self) -> None:
+                super().__init__("org.bluez.Agent1")
+
+            @method()
+            def Release(self) -> None:
+                logger.info("BlueZ pairing agent released")
+
+            @method()
+            def RequestPinCode(
+                self,
+                device: "o",  # type: ignore[name-defined]  # noqa: F821
+            ) -> "s":  # type: ignore[name-defined]  # noqa: F821
+                logger.info("BlueZ RequestPinCode for %s -> 0000", device)
+                return "0000"
+
+            @method()
+            def RequestPasskey(
+                self,
+                device: "o",  # type: ignore[name-defined]  # noqa: F821
+            ) -> "u":  # type: ignore[name-defined]  # noqa: F821
+                logger.info("BlueZ RequestPasskey for %s -> 0", device)
+                return 0
+
+            @method()
+            def RequestConfirmation(
+                self,
+                device: "o",  # type: ignore[name-defined]  # noqa: F821
+                passkey: "u",  # type: ignore[name-defined]  # noqa: F821
+            ) -> None:
+                logger.info("BlueZ auto-confirming pairing for %s (passkey=%s)", device, passkey)
+
+            @method()
+            def RequestAuthorization(
+                self,
+                device: "o",  # type: ignore[name-defined]  # noqa: F821
+            ) -> None:
+                logger.info("BlueZ auto-authorizing device %s", device)
+
+            @method()
+            def AuthorizeService(
+                self,
+                device: "o",  # type: ignore[name-defined]  # noqa: F821
+                uuid: "s",  # type: ignore[name-defined]  # noqa: F821
+            ) -> None:
+                logger.info("BlueZ auto-authorizing service %s for %s", uuid, device)
+
+            @method()
+            def Cancel(self) -> None:
+                logger.info("BlueZ pairing canceled")
+
+        self._bus.export(AGENT_OBJECT_PATH, _HeadlessPairingAgent())
+
         introspection = await self._bus.introspect(BLUEZ_BUS_NAME, "/org/bluez")
         obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/org/bluez", introspection)
+
+        with contextlib.suppress(Exception):
+            agent_mgr = obj.get_interface("org.bluez.AgentManager1")
+            await agent_mgr.call_register_agent(AGENT_OBJECT_PATH, "NoInputNoOutput")
+            await agent_mgr.call_request_default_agent(AGENT_OBJECT_PATH)
+            logger.info("Registered headless BlueZ Agent1 (%s)", AGENT_OBJECT_PATH)
+
         profile_mgr = obj.get_interface("org.bluez.ProfileManager1")
 
         options = {
@@ -412,6 +481,174 @@ class BlueZHFPGateway:
             await asyncio.sleep(duration_sec)
         finally:
             await self.notify_call_ended()
+
+    # --- Zero-SSH Web UI Bluetooth Discovery & Pairing ---
+
+    async def _get_adapter_path(self) -> str | None:
+        if self._bus is None:
+            return None
+        intro = await self._bus.introspect(BLUEZ_BUS_NAME, "/")
+        root = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/", intro)
+        om = root.get_interface("org.freedesktop.DBus.ObjectManager")
+        objects: dict[str, dict[str, dict[str, Any]]] = await om.call_get_managed_objects()
+        for path, ifaces in objects.items():
+            if "org.bluez.Adapter1" in ifaces:
+                return path
+        return None
+
+    async def list_bluetooth_devices(self) -> list[BluetoothDeviceInfo]:
+        if self._bus is None:
+            return []
+        intro = await self._bus.introspect(BLUEZ_BUS_NAME, "/")
+        root = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/", intro)
+        om = root.get_interface("org.freedesktop.DBus.ObjectManager")
+        objects: dict[str, dict[str, dict[str, Any]]] = await om.call_get_managed_objects()
+
+        prefix = self.bt_config.device_name_prefix.lower()
+        devices: list[BluetoothDeviceInfo] = []
+        for _path, ifaces in objects.items():
+            props = ifaces.get("org.bluez.Device1")
+            if not props:
+                continue
+            addr_v = props.get("Address")
+            if addr_v is None:
+                continue
+            addr = str(addr_v.value).upper()
+            name_v = props.get("Alias") or props.get("Name")
+            name = str(name_v.value) if name_v is not None else addr
+            paired = bool(props["Paired"].value) if "Paired" in props else False
+            connected = bool(props["Connected"].value) if "Connected" in props else False
+            trusted = bool(props["Trusted"].value) if "Trusted" in props else False
+            rssi_v = props.get("RSSI")
+            rssi = int(rssi_v.value) if rssi_v is not None else None
+            is_c2j = prefix in name.lower()
+            devices.append(
+                BluetoothDeviceInfo(
+                    address=addr,
+                    name=name,
+                    paired=paired,
+                    connected=connected,
+                    trusted=trusted,
+                    rssi=rssi,
+                    is_cell2jack=is_c2j,
+                )
+            )
+
+        return sorted(
+            devices,
+            key=lambda d: (
+                not d.is_cell2jack,
+                not d.paired,
+                -(d.rssi if d.rssi is not None else -999),
+            ),
+        )
+
+    async def scan_bluetooth_devices(self, duration_sec: float = 8.0) -> list[BluetoothDeviceInfo]:
+        from dbus_fast import Variant
+
+        if self._bus is None:
+            return []
+        async with self._scan_lock:
+            adapter_path = await self._get_adapter_path()
+            if not adapter_path:
+                logger.error("No Bluetooth adapter found on org.bluez")
+                return []
+            intro = await self._bus.introspect(BLUEZ_BUS_NAME, adapter_path)
+            adapter_obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, adapter_path, intro)
+            props = adapter_obj.get_interface("org.freedesktop.DBus.Properties")
+            adapter = adapter_obj.get_interface("org.bluez.Adapter1")
+
+            with contextlib.suppress(Exception):
+                await props.call_set("org.bluez.Adapter1", "Powered", Variant("b", True))
+                await props.call_set("org.bluez.Adapter1", "Pairable", Variant("b", True))
+
+            started = False
+            try:
+                await adapter.call_start_discovery()
+                started = True
+            except Exception as exc:
+                logger.debug("StartDiscovery notice: %s", exc)
+
+            try:
+                await asyncio.sleep(max(2.0, min(20.0, duration_sec)))
+            finally:
+                if started:
+                    with contextlib.suppress(Exception):
+                        await adapter.call_stop_discovery()
+
+            return await self.list_bluetooth_devices()
+
+    async def pair_and_connect(self, address: str) -> tuple[bool, str]:
+        from dbus_fast import Variant
+
+        if self._bus is None:
+            return False, "Bluetooth service is not running."
+        target_addr = address.strip().upper()
+        dev_path, dev_name = await self._find_device_path(target_addr)
+        if not dev_path:
+            return (
+                False,
+                f"Device {target_addr} not found. Put Cell2Jack in pairing mode and scan again.",
+            )
+
+        try:
+            intro = await self._bus.introspect(BLUEZ_BUS_NAME, dev_path)
+            dev_obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, dev_path, intro)
+            dev = dev_obj.get_interface("org.bluez.Device1")
+            props = dev_obj.get_interface("org.freedesktop.DBus.Properties")
+
+            paired_val = await props.call_get("org.bluez.Device1", "Paired")
+            if not bool(paired_val.value):
+                logger.info("Pairing with Bluetooth device %s (%s)", dev_name, target_addr)
+                await asyncio.wait_for(dev.call_pair(), timeout=25.0)
+
+            await props.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
+            logger.info("Connecting to Bluetooth device %s (%s)", dev_name, target_addr)
+            await asyncio.wait_for(dev.call_connect(), timeout=15.0)
+            self._device_name = dev_name
+            self._device_address = target_addr
+            return True, f"Paired and connected to {dev_name} ({target_addr})."
+        except Exception as exc:
+            logger.warning("Failed pairing/connecting %s: %s", target_addr, exc)
+            return False, f"Pairing failed for {dev_name}: {exc}"
+
+    async def forget_device(self, address: str) -> tuple[bool, str]:
+        if self._bus is None:
+            return False, "Bluetooth service is not running."
+        target_addr = address.strip().upper()
+        dev_path, dev_name = await self._find_device_path(target_addr)
+        adapter_path = await self._get_adapter_path()
+        if not dev_path or not adapter_path:
+            return False, f"Device {target_addr} not found."
+
+        try:
+            if self._device_address == target_addr:
+                await self.notify_call_ended()
+                self._close_rfcomm()
+            intro = await self._bus.introspect(BLUEZ_BUS_NAME, adapter_path)
+            adapter_obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, adapter_path, intro)
+            adapter = adapter_obj.get_interface("org.bluez.Adapter1")
+            await adapter.call_remove_device(dev_path)
+            return True, f"Forgot Bluetooth device {dev_name} ({target_addr})."
+        except Exception as exc:
+            return False, f"Could not remove {dev_name}: {exc}"
+
+    async def _find_device_path(self, target_addr: str) -> tuple[str | None, str]:
+        if self._bus is None:
+            return None, target_addr
+        intro = await self._bus.introspect(BLUEZ_BUS_NAME, "/")
+        root = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/", intro)
+        om = root.get_interface("org.freedesktop.DBus.ObjectManager")
+        objects: dict[str, dict[str, dict[str, Any]]] = await om.call_get_managed_objects()
+        for path, ifaces in objects.items():
+            props = ifaces.get("org.bluez.Device1")
+            if not props or "Address" not in props:
+                continue
+            addr = str(props["Address"].value).upper()
+            if addr == target_addr:
+                name_v = props.get("Alias") or props.get("Name")
+                return path, (str(name_v.value) if name_v is not None else addr)
+        return None, target_addr
 
     async def _open_sco(self, *, negotiate: bool) -> None:
         async with self._sco_lock:

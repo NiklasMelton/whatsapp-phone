@@ -35,4 +35,11 @@ def test_wifi_connect_success_and_bad_password_auto_rollback() -> None:
         assert wifi.cached_status().ssid == "EirFiber_5G"
         assert wifi.cached_status().ip_address == "192.168.1.55"
 
+        # Forget Wi-Fi -> drops saved Wi-Fi and starts WhatsAppPhone-Setup AP
+        ap = await wifi.forget_wifi_and_start_ap()
+        assert ap.ap_mode is True
+        assert ap.connected is False
+        assert ap.ssid == "WhatsAppPhone-Setup"
+        assert ap.ip_address == "192.168.4.1"
+
     asyncio.run(_run())

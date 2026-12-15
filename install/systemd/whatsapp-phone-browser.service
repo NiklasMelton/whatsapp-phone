@@ -1,6 +1,6 @@
 [Unit]
 Description=WhatsApp Phone Headless Chromium (WhatsApp Web WebRTC)
-After=whatsapp-phone-xvfb.service network-online.target
+After=systemd-logind.service whatsapp-phone-xvfb.service network-online.target
 Requires=whatsapp-phone-xvfb.service
 
 [Service]

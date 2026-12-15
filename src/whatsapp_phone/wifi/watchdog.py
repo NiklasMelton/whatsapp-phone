@@ -81,6 +81,21 @@ async def run_watchdog(*, state_dir: Path | None = None) -> None:
                                 "message": "Setup hotspot started.",
                             },
                         )
+                    elif action == "forget_wifi":
+                        st = await wifi.forget_wifi_and_start_ap_privileged()
+                        atomic_write_json(
+                            res_path,
+                            {
+                                "request_id": req_id,
+                                "success": True,
+                                "ap_mode": st.ap_mode,
+                                "ssid": st.ssid,
+                                "ip_address": st.ip_address,
+                                "message": (
+                                    f"Forgot saved Wi-Fi. Connect to '{st.ssid}' ({st.ip_address})."
+                                ),
+                            },
+                        )
                     elif action == "connect":
                         result = await wifi.connect_with_rollback_privileged(
                             str(cmd.get("ssid", "")),

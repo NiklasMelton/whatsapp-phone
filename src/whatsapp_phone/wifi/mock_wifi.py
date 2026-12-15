@@ -75,7 +75,7 @@ class MockWiFiManager:
                 message=f"Connected to {ssid} (192.168.1.55).",
             )
 
-        # Bad password or unreachable SSID -> automatic rollback to setup AP
+        # Bad password or unreachable SSID -> automatic rollback to AP
         await self.start_ap_mode()
         return WiFiConnectResult(
             success=False,
@@ -84,3 +84,7 @@ class MockWiFiManager:
             ip_address=self.ap_ip,
             message=f"Could not connect to '{ssid}'. Rolled back to '{self.ap_ssid}'.",
         )
+
+    async def forget_wifi_and_start_ap(self) -> WiFiStatus:
+        self.forgotten_count = getattr(self, "forgotten_count", 0) + 1
+        return await self.start_ap_mode()

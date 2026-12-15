@@ -39,6 +39,9 @@ whatsapp-phone-wifi-watchdog = "whatsapp_phone.wifi.watchdog:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+whatsapp_phone = ["web/templates/*.html", "web/static/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]

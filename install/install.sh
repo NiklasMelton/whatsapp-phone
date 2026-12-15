@@ -35,7 +35,12 @@ apt-get install -y --no-install-recommends \
   pulseaudio-utils libpulse-dev libsbc1 libsbc-dev \
   chromium xvfb fonts-dejavu-core \
   network-manager dnsmasq-base avahi-daemon \
-  espeak-ng zram-tools curl ca-certificates
+  espeak-ng curl ca-certificates
+
+# Only install zram-tools if the OS doesn't already provide zram swap (e.g. Pi OS Trixie rpi-swap)
+if ! swapon --show 2>/dev/null | grep -qi zram; then
+  apt-get install -y --no-install-recommends zram-tools || true
+fi
 
 # 3. Create dedicated non-root appliance user with persistent PipeWire user session
 if ! id -u "${APP_USER}" >/dev/null 2>&1; then
@@ -103,8 +108,11 @@ install -Dm644 "${REPO_ROOT}/install/config/journald/whatsapp-phone.conf" \
 install -Dm644 "${REPO_ROOT}/install/config/systemd/watchdog.conf" \
   /etc/systemd/system.conf.d/whatsapp-phone-watchdog.conf
 
-# 7. Configure zram compressed RAM swap (protects Chromium & microSD longevity)
-if [[ -f /etc/default/zramswap ]]; then
+# 7. Configure zram compressed RAM swap only when OS hasn't already configured zram
+if swapon --show 2>/dev/null | grep -qi zram; then
+  echo "Native zram swap already active; skipping zramswap.service."
+  systemctl disable --now zramswap.service 2>/dev/null || true
+elif [[ -f /etc/default/zramswap ]]; then
   sed -i 's/^#*ALGO=.*/ALGO=lz4/' /etc/default/zramswap
   sed -i 's/^#*PERCENT=.*/PERCENT=50/' /etc/default/zramswap
   systemctl enable --now zramswap.service || true
@@ -134,6 +142,16 @@ done
 
 systemctl daemon-reload
 systemctl restart systemd-journald avahi-daemon bluetooth dbus || true
+
+# Start the dedicated user's systemd + PipeWire session immediately (no reboot required)
+APP_UID="$(id -u "${APP_USER}")"
+loginctl enable-linger "${APP_USER}" || true
+systemctl start "user@${APP_UID}.service" || true
+sudo -u "${APP_USER}" \
+  XDG_RUNTIME_DIR="/run/user/${APP_UID}" \
+  DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/${APP_UID}/bus" \
+  systemctl --user enable --now pipewire.socket pipewire-pulse.socket wireplumber.service || true
+
 systemctl enable --now \
   whatsapp-phone-xvfb.service \
   whatsapp-phone-browser.service \
@@ -141,10 +159,12 @@ systemctl enable --now \
   whatsapp-phone-wifi-watchdog.service \
   whatsapp-phone-updater.timer \
   whatsapp-phone-update-trigger.path
+systemctl restart whatsapp-phone-browser.service whatsapp-phone.service || true
 
 echo ""
 echo "=== whatsapp-phone v${VERSION} installed successfully! ==="
-echo "Next steps:"
-echo "  1. Pair your Cell2Jack once using: bluetoothctl (scan on -> pair <MAC> -> trust <MAC> -> connect <MAC>)"
-echo "  2. Open http://whatsapp-phone.local (or join 'WhatsAppPhone-Setup' Wi-Fi at http://192.168.4.1)"
-echo "  3. Optional remote support: sudo bash ${REPO_ROOT}/install/setup-tailscale.sh"
+echo "Next steps (zero SSH required):"
+echo "  1. Open http://whatsapp-phone.local (or join 'WhatsAppPhone-Setup' Wi-Fi at http://192.168.4.1)"
+echo "  2. Pair your Cell2Jack directly in the Web UI under 'Landline Adapter (Cell2Jack Bluetooth)'"
+echo "  3. Link WhatsApp and add speed dials in the Web UI"
+echo "  4. Optional remote support: sudo bash ${REPO_ROOT}/install/setup-tailscale.sh"

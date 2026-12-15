@@ -99,9 +99,20 @@ async def run_daemon(
     )
     app = create_app(services)
 
-    await wifi.refresh_status()
-    await hfp.start()
-    await whatsapp.start()
+    try:
+        await wifi.refresh_status()
+    except Exception:
+        logger.exception("Initial Wi-Fi status refresh failed; continuing to start Web UI")
+
+    try:
+        await hfp.start()
+    except Exception:
+        logger.exception("HFP Bluetooth startup failed; Web UI will still start for diagnostics")
+
+    try:
+        await whatsapp.start()
+    except Exception:
+        logger.exception("WhatsApp CDP startup failed; Web UI will still start for diagnostics")
 
     uvi_config = uvicorn.Config(
         app,

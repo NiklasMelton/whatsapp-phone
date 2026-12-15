@@ -21,6 +21,7 @@ from typing import Any
 logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
+DEFAULT_DBUS_POLICY_PATH = Path("/etc/dbus-1/system.d/whatsapp-phone.conf")
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,13 +78,31 @@ def write_chromium_flags_env(
     return True
 
 
+def sync_dbus_policy(
+    release_dir: Path, policy_dest: Path = DEFAULT_DBUS_POLICY_PATH
+) -> bool:
+    """Sync updated BlueZ D-Bus policy from release if changed; returns True if updated."""
+    src = release_dir / "install" / "config" / "dbus" / "whatsapp-phone.conf"
+    if not src.is_file():
+        return False
+    new_content = src.read_text(encoding="utf-8")
+    if policy_dest.is_file() and policy_dest.read_text(encoding="utf-8") == new_content:
+        return False
+    policy_dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = policy_dest.with_suffix(".conf.tmp")
+    tmp.write_text(new_content, encoding="utf-8")
+    os.replace(tmp, policy_dest)
+    return True
+
+
 async def apply_infra_manifest(
     release_dir: Path,
     *,
     allow_apt_upgrades: bool = True,
     chromium_env_path: Path = DEFAULT_CHROMIUM_ENV_PATH,
+    dbus_policy_path: Path = DEFAULT_DBUS_POLICY_PATH,
 ) -> InfraApplyResult:
-    """Apply infra.json packages, pins, and Chromium flags on a Debian/Raspberry Pi OS host."""
+    """Apply infra.json packages, pins, D-Bus policy, and Chromium flags on Debian/Pi OS."""
     manifest_path = release_dir / "infra.json"
     if not manifest_path.is_file():
         return InfraApplyResult(ok=True, message="No infra.json in release.")
@@ -98,6 +117,20 @@ async def apply_infra_manifest(
         flags_changed = write_chromium_flags_env(manifest.chromium_extra_flags, chromium_env_path)
     except OSError as exc:
         logger.warning("Could not write %s: %s", chromium_env_path, exc)
+
+    if os.geteuid() == 0:
+        try:
+            if sync_dbus_policy(release_dir, dbus_policy_path) and shutil.which("systemctl"):
+                proc = await asyncio.create_subprocess_exec(
+                    "systemctl",
+                    "reload",
+                    "dbus",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+        except OSError as exc:
+            logger.warning("Could not sync D-Bus policy %s: %s", dbus_policy_path, exc)
 
     if not allow_apt_upgrades or not shutil.which("apt-get") or os.geteuid() != 0:
         return InfraApplyResult(

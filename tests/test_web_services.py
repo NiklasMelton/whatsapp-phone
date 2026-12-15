@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import io
 import json
 import zipfile
@@ -124,3 +125,41 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     diag = client.get("/api/diagnostics.zip")
     assert diag.status_code == 200
     assert diag.headers["content-type"] == "application/zip"
+
+    # Zero-SSH Bluetooth scan, pair, and forget
+    scan = client.post("/api/bluetooth/scan", json={"duration_sec": 2})
+    assert scan.status_code == 200
+    assert len(scan.json()["devices"]) >= 2
+    assert scan.json()["has_paired"] is True
+
+    pair_bt = client.post("/api/bluetooth/pair", json={"address": "AA:BB:CC:DD:EE:FF"})
+    assert pair_bt.status_code == 200
+    assert services.config_store.load().bluetooth.paired_address == "AA:BB:CC:DD:EE:FF"
+
+    forget_bt = client.delete("/api/bluetooth/AA:BB:CC:DD:EE:FF")
+    assert forget_bt.status_code == 200
+    assert services.config_store.load().bluetooth.paired_address is None
+
+    # Forget Wi-Fi -> transitions cleanly to WhatsAppPhone-Setup AP
+    forget_wifi = client.post("/api/wifi/forget")
+    assert forget_wifi.status_code == 200
+    assert forget_wifi.json()["wifi"]["ap_mode"] is True
+    assert forget_wifi.json()["wifi"]["ssid"] == "WhatsAppPhone-Setup"
+
+
+def test_mock_hfp_bluetooth_pairing_lifecycle() -> None:
+    async def _run() -> None:
+        hfp = MockHFPBackend(connected=False, auto_slc=False)
+        found = await hfp.scan_bluetooth_devices(duration_sec=2.0)
+        assert any(d.address == "AA:BB:CC:DD:EE:FF" and d.is_cell2jack for d in found)
+
+        ok, msg = await hfp.pair_and_connect("AA:BB:CC:DD:EE:FF")
+        assert ok is True
+        assert "Cell2Jack" in msg
+        assert hfp.status().connected is True
+
+        ok_del, _ = await hfp.forget_device("AA:BB:CC:DD:EE:FF")
+        assert ok_del is True
+        assert hfp.status().connected is False
+
+    asyncio.run(_run())

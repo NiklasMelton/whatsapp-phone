@@ -8,7 +8,11 @@ from whatsapp_phone.hfp.at_parser import (
     HFPATSession,
     HFPEvent,
 )
-from whatsapp_phone.hfp.interface import HandsetStatus, HFPEventCallback
+from whatsapp_phone.hfp.interface import (
+    BluetoothDeviceInfo,
+    HandsetStatus,
+    HFPEventCallback,
+)
 
 
 class MockHFPBackend:
@@ -26,6 +30,26 @@ class MockHFPBackend:
         self.ringing = False
         self.tx_frames: list[bytes] = []
         self.test_ring_count = 0
+        self.devices: dict[str, BluetoothDeviceInfo] = {
+            "00:11:22:33:44:55": BluetoothDeviceInfo(
+                address="00:11:22:33:44:55",
+                name="Cell2Jack(E77)-Mock",
+                paired=connected,
+                connected=connected,
+                trusted=connected,
+                rssi=-45,
+                is_cell2jack=True,
+            ),
+            "AA:BB:CC:DD:EE:FF": BluetoothDeviceInfo(
+                address="AA:BB:CC:DD:EE:FF",
+                name="Cell2Jack(E77)",
+                paired=False,
+                connected=False,
+                trusted=False,
+                rssi=-52,
+                is_cell2jack=True,
+            ),
+        }
 
         if connected and auto_slc:
             # Perform a realistic Cell2Jack SLC handshake immediately
@@ -140,6 +164,42 @@ class MockHFPBackend:
         self.test_ring_count += 1
         await self.notify_incoming_ring("+3530000000", "Test Ring")
         await self.notify_call_ended()
+
+    async def list_bluetooth_devices(self) -> list[BluetoothDeviceInfo]:
+        return sorted(
+            self.devices.values(),
+            key=lambda d: (not d.is_cell2jack, not d.paired, -(d.rssi or -999)),
+        )
+
+    async def scan_bluetooth_devices(self, duration_sec: float = 8.0) -> list[BluetoothDeviceInfo]:
+        return await self.list_bluetooth_devices()
+
+    async def pair_and_connect(self, address: str) -> tuple[bool, str]:
+        addr = address.strip().upper()
+        dev = self.devices.get(addr)
+        if dev is None:
+            return False, f"Bluetooth device {addr} not found. Run a scan first."
+        updated = BluetoothDeviceInfo(
+            address=dev.address,
+            name=dev.name,
+            paired=True,
+            connected=True,
+            trusted=True,
+            rssi=dev.rssi,
+            is_cell2jack=dev.is_cell2jack,
+        )
+        self.devices[addr] = updated
+        self._connected = True
+        return True, f"Paired and connected to {dev.name} ({addr})."
+
+    async def forget_device(self, address: str) -> tuple[bool, str]:
+        addr = address.strip().upper()
+        removed = self.devices.pop(addr, None)
+        if removed is None:
+            return False, f"Device {addr} not found."
+        if removed.connected:
+            self._connected = False
+        return True, f"Removed Bluetooth device {removed.name} ({addr})."
 
     def tx_text(self) -> str:
         """Convenience helper for assertions on emitted AT text."""

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_phone.config import atomic_write_json
+from whatsapp_phone.paths import resolve_release_root
 
 OVERRIDE_FILENAME = "selectors_override.json"
 
@@ -41,7 +42,7 @@ class SelectorBundle:
 
 
 def default_selectors_path() -> Path:
-    return Path(__file__).resolve().parents[3] / "selectors.json"
+    return resolve_release_root(__file__) / "selectors.json"
 
 
 def parse_selectors_dict(raw: dict[str, Any], *, source: str = "bundled") -> SelectorBundle:

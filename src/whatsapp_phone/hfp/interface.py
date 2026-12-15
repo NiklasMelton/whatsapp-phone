@@ -21,6 +21,17 @@ class HandsetStatus:
     codec: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class BluetoothDeviceInfo:
+    address: str
+    name: str
+    paired: bool
+    connected: bool
+    trusted: bool
+    rssi: int | None = None
+    is_cell2jack: bool = False
+
+
 class HFPBackend(Protocol):
     def set_event_callback(self, callback: HFPEventCallback) -> None:
         ...
@@ -68,4 +79,20 @@ class HFPBackend(Protocol):
 
     async def test_ring(self, duration_sec: float = 4.0) -> None:
         """Ring the physical handset briefly from the Web UI 'Test Ring' button."""
+        ...
+
+    async def list_bluetooth_devices(self) -> list[BluetoothDeviceInfo]:
+        """List known/paired Bluetooth devices without starting an active scan."""
+        ...
+
+    async def scan_bluetooth_devices(self, duration_sec: float = 8.0) -> list[BluetoothDeviceInfo]:
+        """Run an active Bluetooth discovery scan for nearby Cell2Jack devices."""
+        ...
+
+    async def pair_and_connect(self, address: str) -> tuple[bool, str]:
+        """Pair, trust, and connect a Bluetooth device by MAC address."""
+        ...
+
+    async def forget_device(self, address: str) -> tuple[bool, str]:
+        """Disconnect and unpair/remove a Bluetooth device by MAC address."""
         ...

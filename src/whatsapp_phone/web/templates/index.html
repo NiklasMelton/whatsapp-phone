@@ -32,6 +32,19 @@
       </div>
     </section>
 
+    <!-- Bluetooth Landline Adapter (Hidden automatically once paired) -->
+    <section class="card {{ 'hidden' if status.handset.connected else '' }}" id="section-bluetooth">
+      <h2>Pair Landline Adapter (Cell2Jack)</h2>
+      <p class="hint">
+        Put your Cell2Jack adapter in pairing mode (blue light flashing), then tap <strong>Scan for Cell2Jack</strong>.
+      </p>
+      <div class="btn-row">
+        <button type="button" id="btn-bt-scan" class="btn primary">Scan for Cell2Jack</button>
+      </div>
+      <div id="bt-msg" class="feedback"></div>
+      <div id="bt-device-list" class="list" style="margin-top: 10px;"></div>
+    </section>
+
     <!-- WhatsApp Linking -->
     <section class="card" id="section-link">
       <h2>Link WhatsApp Account</h2>
@@ -189,6 +202,15 @@
           </div>
           <div id="adv-config-msg" class="feedback"></div>
         </form>
+
+        <hr class="divider">
+        <h3>Paired Connections (Forget / Reset)</h3>
+        <p class="hint">Forget paired Bluetooth or saved Wi-Fi credentials to re-run first-time setup.</p>
+        <div id="adv-bt-paired-list" class="list"></div>
+        <div class="btn-row">
+          <button type="button" id="btn-forget-wifi" class="btn danger">Forget Wi-Fi &amp; Start Setup Hotspot</button>
+        </div>
+        <div id="adv-conn-msg" class="feedback"></div>
 
         <hr class="divider">
         <h3>WhatsApp Web Selectors Override (<span id="adv-sel-source">{{ status.whatsapp.selector_source }}</span>)</h3>

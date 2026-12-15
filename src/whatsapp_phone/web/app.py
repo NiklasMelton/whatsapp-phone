@@ -404,6 +404,52 @@ def create_app(services: AppServices) -> Any:
         asyncio.create_task(services.hfp.test_ring(duration_sec=4.0))
         return {"ok": True, "message": "Ringing handset for 4 seconds."}
 
+    # --- Zero-SSH Bluetooth Pairing (Cell2Jack) ---
+    @app.get("/api/bluetooth/devices")
+    async def api_bt_list() -> dict[str, Any]:
+        devices = await services.hfp.list_bluetooth_devices()
+        return {
+            "devices": [asdict(d) for d in devices],
+            "has_paired": any(d.paired for d in devices),
+        }
+
+    @app.post("/api/bluetooth/scan")
+    async def api_bt_scan(payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        duration = 8.0
+        if isinstance(payload, dict) and "duration_sec" in payload:
+            duration = max(2.0, min(15.0, float(payload["duration_sec"])))
+        devices = await services.hfp.scan_bluetooth_devices(duration_sec=duration)
+        return {
+            "devices": [asdict(d) for d in devices],
+            "has_paired": any(d.paired for d in devices),
+        }
+
+    @app.post("/api/bluetooth/pair")
+    async def api_bt_pair(payload: dict[str, Any]) -> dict[str, Any]:
+        address = str(payload.get("address", "")).strip().upper()
+        if not address:
+            raise HTTPException(status_code=400, detail="Missing Bluetooth MAC address.")
+        ok, message = await services.hfp.pair_and_connect(address)
+        if not ok:
+            raise HTTPException(status_code=502, detail=message)
+        # Persist paired MAC so Cell2Jack auto-reconnects after reboots
+        cfg = services.config_store.load()
+        cfg.bluetooth.paired_address = address
+        services.save_config(cfg)
+        return {"ok": True, "address": address, "message": message}
+
+    @app.delete("/api/bluetooth/{address}")
+    async def api_bt_forget(address: str) -> dict[str, Any]:
+        target = address.strip().upper()
+        ok, message = await services.hfp.forget_device(target)
+        if not ok:
+            raise HTTPException(status_code=404, detail=message)
+        cfg = services.config_store.load()
+        if cfg.bluetooth.paired_address == target:
+            cfg.bluetooth.paired_address = None
+            services.save_config(cfg)
+        return {"ok": True, "address": target, "message": message}
+
     # --- Wi-Fi Setup ---
     @app.get("/api/wifi/scan")
     async def api_wifi_scan() -> dict[str, Any]:
@@ -423,6 +469,25 @@ def create_app(services: AppServices) -> Any:
     async def api_wifi_start_ap() -> dict[str, Any]:
         st = await services.wifi.start_ap_mode()
         return asdict(st)
+
+    @app.post("/api/wifi/forget")
+    async def api_wifi_forget() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot forget Wi-Fi while a call is active."},
+            )
+        st = await services.wifi.forget_wifi_and_start_ap()
+        return JSONResponse(
+            content={
+                "ok": True,
+                "wifi": asdict(st),
+                "message": (
+                    f"Saved Wi-Fi forgotten. Reconnect your phone to '{st.ssid}' "
+                    f"and open http://{st.ip_address or '192.168.4.1'}."
+                ),
+            }
+        )
 
     # --- Diagnostics & Updates ---
     @app.get("/api/diagnostics.zip")

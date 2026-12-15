@@ -59,3 +59,15 @@ def test_selectors_json_loads_and_formats_send_url() -> None:
 
 def test_version_file_readable() -> None:
     assert get_version() == "0.1.0"
+
+
+def test_resolve_release_root_env_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from whatsapp_phone.paths import resolve_release_root
+
+    (tmp_path / "VERSION").write_text("9.9.9\n", encoding="utf-8")
+    (tmp_path / "selectors.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("WHATSAPP_PHONE_RELEASE_DIR", str(tmp_path))
+    assert resolve_release_root("/nonexistent/site-packages/pkg.py") == tmp_path
+    assert get_version() == "9.9.9"

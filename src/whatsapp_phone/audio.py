@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Protocol
 
 from whatsapp_phone.config import AudioConfig
+from whatsapp_phone.paths import resolve_release_root
 
 logger = logging.getLogger(__name__)
 
@@ -85,7 +86,7 @@ class PipeWirePromptPlayer:
     ) -> None:
         self.audio_config = audio_config
         self.prompts_dir = prompts_dir or (
-            Path(__file__).resolve().parents[2] / "assets" / "prompts"
+            resolve_release_root(__file__) / "assets" / "prompts"
         )
 
     async def play_prompt(self, prompt: VoicePrompt) -> None:
