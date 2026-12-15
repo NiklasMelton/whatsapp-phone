@@ -134,6 +134,8 @@ class PlaywrightWhatsAppController:
         self._nav_lock = asyncio.Lock()
         self._last_auto_reload_ts: float = 0.0
         self._loading_since_ts: float | None = None
+        self._active_chat_phone: str | None = None
+        self._active_chat_title: str | None = None
 
     def set_event_callback(self, callback: WhatsAppEventCallback) -> None:
         self._callback = callback
@@ -234,6 +236,8 @@ class PlaywrightWhatsAppController:
     async def _disconnect_cdp(self) -> None:
         self._cdp_connected = False
         self._page = None
+        self._active_chat_phone = None
+        self._active_chat_title = None
         if self._browser is not None:
             with contextlib.suppress(Exception):
                 await self._browser.close()
@@ -366,62 +370,246 @@ class PlaywrightWhatsAppController:
         if self._link_state != WhatsAppLinkState.LINKED:
             return CallAttemptResult.NOT_LINKED
 
-        url = self.selectors.send_url(e164_phone)
+        t0 = asyncio.get_running_loop().time()
         async with self._nav_lock:
             try:
-                await self._page.goto(url, wait_until="domcontentloaded", timeout=35_000)
-                await self._install_observer(self._page)
-
-                deadline = asyncio.get_running_loop().time() + 30.0
-                while asyncio.get_running_loop().time() < deadline:
-                    # Dismiss first-time VoIP calling NUX overlay if present
-                    nux = await self._first_visible(
-                        self.selectors.app_state.get("nux_close_button", ()),
-                        timeout_ms=150,
+                # 1. Instant path (~0.1s): chat for this exact number is already open
+                if await self._try_click_already_open_chat(e164_phone):
+                    dt = asyncio.get_running_loop().time() - t0
+                    logger.info(
+                        "Placed WhatsApp voice call to %s in %.2fs (same_chat)",
+                        e164_phone,
+                        dt,
                     )
-                    if nux is not None:
-                        with contextlib.suppress(Exception):
-                            await nux.click()
+                    return CallAttemptResult.RINGING
 
-                    invalid = await self._first_visible(
-                        self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
-                        timeout_ms=250,
+                # 2. Fast in-SPA path (~1-2s): open via New chat search without reloading page
+                if await self._try_fast_new_chat_dial(e164_phone):
+                    dt = asyncio.get_running_loop().time() - t0
+                    logger.info(
+                        "Placed WhatsApp voice call to %s in %.2fs (fast_new_chat)",
+                        e164_phone,
+                        dt,
                     )
-                    if invalid is not None:
-                        ok_btn = await self._first_visible(
-                            self.selectors.chat_and_dial.get("dialog_ok_button", ()),
-                            timeout_ms=500,
-                        )
-                        if ok_btn is not None:
-                            await ok_btn.click()
-                        return CallAttemptResult.NOT_ON_WHATSAPP
+                    return CallAttemptResult.RINGING
 
-                    call_btn = await self._first_visible(
-                        self.selectors.chat_and_dial.get("voice_call_button", ()),
-                        timeout_ms=400,
-                    )
-                    if call_btn is not None:
-                        self._clear_selector_warning("voice_call_button")
-                        await call_btn.click()
-                        # Wait briefly for call UI markers to appear
-                        active = await self._first_visible(
-                            self.selectors.call_controls.get("active_call_markers", ()),
-                            timeout_ms=4000,
-                        )
-                        return (
-                            CallAttemptResult.RINGING
-                            if active is not None
-                            else CallAttemptResult.RINGING
-                        )
-
-                    await asyncio.sleep(0.3)
-
-                self._record_selector_warning("voice_call_button")
-                return CallAttemptResult.FAILED
+                # 3. Authoritative fallback (~8-10s): full URL navigation
+                #    Handles unsaved/invalid numbers and survives New Chat UI changes.
+                return await self._place_voice_call_via_url(e164_phone, t0=t0)
             except Exception as exc:
                 self._last_error = f"place_voice_call failed: {exc}"
                 logger.exception("place_voice_call failed for %s", e164_phone)
                 return CallAttemptResult.FAILED
+
+    async def _current_chat_header_title(self) -> str:
+        if self._page is None:
+            return ""
+        for sel in self.selectors.chat_and_dial.get("chat_header_title", ()):
+            try:
+                loc = self._page.locator(sel).first
+                if await loc.is_visible(timeout=150):
+                    title_attr = await loc.get_attribute("title")
+                    text = (title_attr or (await loc.inner_text()) or "").strip()
+                    if text:
+                        return text
+            except Exception:
+                continue
+        return ""
+
+    async def _dismiss_nux_if_present(self) -> None:
+        nux = await self._first_visible(
+            self.selectors.app_state.get("nux_close_button", ()),
+            timeout_ms=150,
+        )
+        if nux is not None:
+            with contextlib.suppress(Exception):
+                await nux.click(timeout=1000)
+
+    async def _try_click_already_open_chat(self, e164_phone: str) -> bool:
+        if (
+            self._page is None
+            or self._active_chat_phone != e164_phone
+            or not self._active_chat_title
+        ):
+            return False
+        current_title = await self._current_chat_header_title()
+        if not current_title or current_title != self._active_chat_title:
+            return False
+        await self._dismiss_nux_if_present()
+        call_btn = await self._first_visible(
+            self.selectors.chat_and_dial.get("voice_call_button", ()),
+            timeout_ms=300,
+        )
+        if call_btn is None:
+            return False
+        self._clear_selector_warning("voice_call_button")
+        await call_btn.click(timeout=3000)
+        return True
+
+    async def _close_new_chat_drawer(self) -> None:
+        if self._page is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._page.keyboard.press("Escape")
+            await asyncio.sleep(0.15)
+            await self._page.keyboard.press("Escape")
+
+    async def _try_fast_new_chat_dial(self, e164_phone: str) -> bool:
+        """Open a contact in the already-loaded SPA via New chat search (~1-2s)."""
+        if self._page is None:
+            return False
+
+        search_sels = self.selectors.chat_and_dial.get("new_chat_search_input", ())
+        new_chat_sels = self.selectors.chat_and_dial.get("new_chat_button", ())
+        if not search_sels or not new_chat_sels:
+            return False
+
+        prev_title = await self._current_chat_header_title()
+
+        search_input = await self._first_visible(search_sels, timeout_ms=200)
+        if search_input is None:
+            new_chat_btn = await self._first_visible(new_chat_sels, timeout_ms=800)
+            if new_chat_btn is None:
+                return False
+            await new_chat_btn.click(timeout=2000)
+            search_input = await self._first_visible(search_sels, timeout_ms=2000)
+            if search_input is None:
+                await self._close_new_chat_drawer()
+                return False
+
+        await search_input.fill(e164_phone)
+        # Allow React search filter to flush before inspecting results
+        await asyncio.sleep(0.25)
+
+        static_actions = {"new group", "new contact", "new community", "new call", "new broadcast"}
+        selected_title = ""
+        matched_row = None
+        deadline = asyncio.get_running_loop().time() + 2.2
+
+        while asyncio.get_running_loop().time() < deadline:
+            # Verify the unfiltered "New group" row is gone before accepting a match
+            try:
+                probe: dict[str, Any] = await self._page.evaluate(
+                    """() => {
+                        const items = [...document.querySelectorAll("div[role=listitem]")]
+                            .filter(el => {
+                                const r = el.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0 && r.left < 460 && r.top > 100;
+                            });
+                        const texts = items.map(el => (el.innerText || "").trim());
+                        const hasStatic = texts.some(t =>
+                            /^(new group|new contact|new community)/i.test(t)
+                        );
+                        return {count: items.length, hasStatic, first: texts[0] || ""};
+                    }"""
+                )
+            except Exception:
+                break
+
+            count = int(probe.get("count", 0))
+            has_static = bool(probe.get("hasStatic", True))
+            first_text = str(probe.get("first", "")).strip()
+            first_line = first_text.splitlines()[0].strip() if first_text else ""
+
+            if (
+                not has_static
+                and 1 <= count <= 3
+                and first_line
+                and first_line.lower() not in static_actions
+            ):
+                row = await self._first_visible(
+                    self.selectors.chat_and_dial.get("new_chat_first_result", ()),
+                    timeout_ms=300,
+                )
+                if row is not None:
+                    matched_row = row
+                    selected_title = first_line
+                    break
+
+            await asyncio.sleep(0.1)
+
+        if matched_row is None:
+            logger.info(
+                "Fast New chat search found no direct match for %s; falling back to URL dial",
+                e164_phone,
+            )
+            await self._close_new_chat_drawer()
+            return False
+
+        await matched_row.click(timeout=2000)
+
+        # Wait for the target chat header to actually swap in (avoid clicking Voice call
+        # on the previously-open chat before React finishes rendering the new chat).
+        swap_deadline = asyncio.get_running_loop().time() + 2.5
+        while asyncio.get_running_loop().time() < swap_deadline:
+            drawer_still_open = await self._first_visible(search_sels, timeout_ms=100)
+            cur_title = await self._current_chat_header_title()
+            title_matches = bool(cur_title) and (
+                cur_title == selected_title
+                or (cur_title != prev_title)
+                or _digits_only(cur_title) == _digits_only(e164_phone)
+            )
+            if drawer_still_open is None and title_matches:
+                await self._dismiss_nux_if_present()
+                call_btn = await self._first_visible(
+                    self.selectors.chat_and_dial.get("voice_call_button", ()),
+                    timeout_ms=400,
+                )
+                if call_btn is not None:
+                    self._clear_selector_warning("voice_call_button")
+                    await call_btn.click(timeout=3000)
+                    self._active_chat_phone = e164_phone
+                    self._active_chat_title = cur_title
+                    return True
+            await asyncio.sleep(0.1)
+
+        await self._close_new_chat_drawer()
+        return False
+
+    async def _place_voice_call_via_url(self, e164_phone: str, *, t0: float) -> CallAttemptResult:
+        assert self._page is not None
+        url = self.selectors.send_url(e164_phone)
+        await self._page.goto(url, wait_until="domcontentloaded", timeout=35_000)
+        await self._install_observer(self._page)
+
+        deadline = asyncio.get_running_loop().time() + 30.0
+        while asyncio.get_running_loop().time() < deadline:
+            await self._dismiss_nux_if_present()
+
+            invalid = await self._first_visible(
+                self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
+                timeout_ms=250,
+            )
+            if invalid is not None:
+                ok_btn = await self._first_visible(
+                    self.selectors.chat_and_dial.get("dialog_ok_button", ()),
+                    timeout_ms=500,
+                )
+                if ok_btn is not None:
+                    await ok_btn.click()
+                return CallAttemptResult.NOT_ON_WHATSAPP
+
+            call_btn = await self._first_visible(
+                self.selectors.chat_and_dial.get("voice_call_button", ()),
+                timeout_ms=400,
+            )
+            if call_btn is not None:
+                self._clear_selector_warning("voice_call_button")
+                await call_btn.click(timeout=3000)
+                self._active_chat_phone = e164_phone
+                self._active_chat_title = await self._current_chat_header_title()
+                dt = asyncio.get_running_loop().time() - t0
+                logger.info(
+                    "Placed WhatsApp voice call to %s in %.2fs (url_fallback)",
+                    e164_phone,
+                    dt,
+                )
+                return CallAttemptResult.RINGING
+
+            await asyncio.sleep(0.3)
+
+        self._record_selector_warning("voice_call_button")
+        return CallAttemptResult.FAILED
 
     async def answer_incoming_call(self) -> bool:
         ok = await self._click_any(self.selectors.call_controls.get("accept_call_button", ()))
@@ -591,6 +779,10 @@ class PlaywrightWhatsAppController:
                 await self._callback(event)
             except Exception:
                 logger.exception("Error dispatching WhatsApp event %r", event)
+
+
+def _digits_only(value: str) -> str:
+    return "".join(ch for ch in value if ch.isdigit())
 
 
 def _render_qr_png(data: str) -> bytes | None:

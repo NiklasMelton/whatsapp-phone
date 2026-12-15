@@ -59,6 +59,20 @@
     ]
   },
   "chat_and_dial": {
+    "new_chat_button": [
+      "button[aria-label='New chat']",
+      "div[role='button'][aria-label='New chat']",
+      "span[data-icon='new-chat-outline']"
+    ],
+    "new_chat_search_input": [
+      "input[aria-label='Search name, number or @username']",
+      "input[aria-label*='Search name, number']",
+      "div[contenteditable='true'][aria-label*='Search name']"
+    ],
+    "new_chat_first_result": [
+      "div[role='listitem'][data-testid='list-item-0']",
+      "div[role='listitem']"
+    ],
     "chat_header_title": [
       "#main header span[dir='auto'][title]",
       "#main header [data-testid='conversation-info-header-chat-title']",
