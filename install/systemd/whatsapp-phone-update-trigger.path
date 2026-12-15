@@ -1,0 +1,9 @@
+[Unit]
+Description=Trigger WhatsApp Phone Auto-Updater on Web UI manual update request
+
+[Path]
+PathExists=/var/lib/whatsapp-phone/update_request.json
+Unit=whatsapp-phone-updater.service
+
+[Install]
+WantedBy=multi-user.target

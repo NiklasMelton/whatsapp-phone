@@ -1,0 +1,9 @@
+[Unit]
+Description=WhatsApp Phone Atomic Auto-Updater
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+Environment=WHATSAPP_PHONE_STATE_DIR=/var/lib/whatsapp-phone
+ExecStart=/opt/whatsapp-phone/current/.venv/bin/whatsapp-phone-updater

@@ -1,0 +1,35 @@
+[Unit]
+Description=WhatsApp Phone Headless Chromium (WhatsApp Web WebRTC)
+After=whatsapp-phone-xvfb.service network-online.target
+Requires=whatsapp-phone-xvfb.service
+
+[Service]
+Type=simple
+User=whatsapp-phone
+Group=whatsapp-phone
+Environment=DISPLAY=:99
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=PULSE_SERVER=unix:/run/user/%U/pulse/native
+ExecStartPre=/bin/mkdir -p /var/lib/whatsapp-phone/chrome-profile /tmp/whatsapp-phone-chrome-cache
+ExecStart=/usr/bin/chromium \
+  --no-first-run \
+  --no-default-browser-check \
+  --disable-dev-shm-usage \
+  --disable-gpu-sandbox \
+  --disable-background-timer-throttling \
+  --disable-backgrounding-occluded-windows \
+  --disable-renderer-backgrounding \
+  --use-fake-ui-for-media-stream \
+  --autoplay-policy=no-user-gesture-required \
+  --remote-debugging-address=127.0.0.1 \
+  --remote-debugging-port=9222 \
+  --user-data-dir=/var/lib/whatsapp-phone/chrome-profile \
+  --disk-cache-dir=/tmp/whatsapp-phone-chrome-cache \
+  --window-size=1280,800 \
+  https://web.whatsapp.com/
+Restart=always
+RestartSec=5
+MemoryMax=2G
+
+[Install]
+WantedBy=multi-user.target

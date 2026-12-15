@@ -1,0 +1,474 @@
+"""Playwright/CDP semantic controller for WhatsApp Web in headless Chromium.
+
+All DOM selectors are loaded from externalized selectors.json so Meta UI tweaks
+can be shipped via tiny GitHub Releases without changing call logic.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+from pathlib import Path
+from typing import Any
+
+from whatsapp_phone.whatsapp.interface import (
+    CallAttemptResult,
+    WhatsAppCallConnectedEvent,
+    WhatsAppCallEndedEvent,
+    WhatsAppEvent,
+    WhatsAppEventCallback,
+    WhatsAppIncomingCallEvent,
+    WhatsAppLinkState,
+    WhatsAppLinkStateChangedEvent,
+    WhatsAppStatus,
+)
+from whatsapp_phone.whatsapp.selectors import SelectorBundle, load_selectors
+
+logger = logging.getLogger(__name__)
+
+
+_OBSERVER_JS = r"""
+(selectors) => {
+  if (window.__wpObserverInstalled) {
+    return;
+  }
+  window.__wpObserverInstalled = true;
+
+  let lastIncomingKey = null;
+  let lastCallActive = false;
+
+  const queryFirst = (list) => {
+    for (const sel of list || []) {
+      try {
+        const el = document.querySelector(sel);
+        if (el && (el.offsetParent !== null || el.getClientRects().length > 0)) {
+          return el;
+        }
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  const inspect = () => {
+    const incoming = queryFirst(selectors.incoming_call_banner);
+    if (incoming) {
+      const nameEl = queryFirst(selectors.incoming_caller_name);
+      const caller = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : '') || 'WhatsApp Caller';
+      if (lastIncomingKey !== caller) {
+        lastIncomingKey = caller;
+        if (typeof window.__wpCallEvent === 'function') {
+          window.__wpCallEvent({ type: 'incoming', caller_name: caller });
+        }
+      }
+      return;
+    }
+
+    if (lastIncomingKey !== null) {
+      lastIncomingKey = null;
+      const nowActive = Boolean(queryFirst(selectors.active_call_markers));
+      if (!nowActive && typeof window.__wpCallEvent === 'function') {
+        window.__wpCallEvent({ type: 'ended', reason: 'missed_or_cancelled' });
+      }
+    }
+
+    const active = Boolean(queryFirst(selectors.active_call_markers));
+    if (active && !lastCallActive) {
+      lastCallActive = true;
+      if (typeof window.__wpCallEvent === 'function') {
+        window.__wpCallEvent({ type: 'active' });
+      }
+    } else if (!active && lastCallActive) {
+      lastCallActive = false;
+      if (typeof window.__wpCallEvent === 'function') {
+        window.__wpCallEvent({ type: 'ended', reason: 'call_closed' });
+      }
+    }
+  };
+
+  const observer = new MutationObserver(() => inspect());
+  observer.observe(document.documentElement || document.body, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+  });
+  inspect();
+}
+"""
+
+
+class PlaywrightWhatsAppController:
+    """Controls WhatsApp Web via Playwright connected over CDP to system Chromium."""
+
+    def __init__(
+        self,
+        cdp_url: str = "http://127.0.0.1:9222",
+        *,
+        selectors_path: Path | str | None = None,
+        health_interval_sec: float = 5.0,
+    ) -> None:
+        self.cdp_url = cdp_url
+        self.selectors: SelectorBundle = load_selectors(selectors_path)
+        self.health_interval_sec = health_interval_sec
+
+        self._callback: WhatsAppEventCallback | None = None
+        self._playwright: Any = None
+        self._browser: Any = None
+        self._page: Any = None
+        self._link_state = WhatsAppLinkState.DISCONNECTED
+        self._cdp_connected = False
+        self._last_error: str | None = None
+
+        self._running = False
+        self._watchdog_task: asyncio.Task[None] | None = None
+        self._nav_lock = asyncio.Lock()
+
+    def set_event_callback(self, callback: WhatsAppEventCallback) -> None:
+        self._callback = callback
+
+    def status(self) -> WhatsAppStatus:
+        return WhatsAppStatus(
+            link_state=self._link_state,
+            cdp_connected=self._cdp_connected,
+            last_error=self._last_error,
+        )
+
+    async def start(self) -> None:
+        self._running = True
+        self._watchdog_task = asyncio.create_task(self._watchdog_loop())
+
+    async def stop(self) -> None:
+        self._running = False
+        if self._watchdog_task is not None:
+            self._watchdog_task.cancel()
+            await asyncio.gather(self._watchdog_task, return_exceptions=True)
+            self._watchdog_task = None
+        await self._disconnect_cdp()
+
+    async def _watchdog_loop(self) -> None:
+        """Maintains CDP connection, clicks 'Use Here', and tracks link state."""
+        while self._running:
+            try:
+                if not self._cdp_connected or self._page is None:
+                    await self._connect_cdp()
+                if self._page is not None:
+                    await self._check_health_and_state()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._last_error = str(exc)
+                logger.warning("WhatsApp CDP watchdog error: %s", exc)
+                await self._disconnect_cdp()
+            await asyncio.sleep(self.health_interval_sec)
+
+    async def _connect_cdp(self) -> None:
+        from playwright.async_api import async_playwright
+
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
+
+        try:
+            self._browser = await self._playwright.chromium.connect_over_cdp(
+                self.cdp_url, timeout=10_000
+            )
+        except Exception as exc:
+            self._cdp_connected = False
+            self._last_error = f"CDP connect failed: {exc}"
+            await self._set_link_state(WhatsAppLinkState.DISCONNECTED)
+            return
+
+        contexts = self._browser.contexts
+        context = contexts[0] if contexts else await self._browser.new_context()
+        pages = context.pages
+        page = None
+        for candidate in pages:
+            if "web.whatsapp.com" in (candidate.url or ""):
+                page = candidate
+                break
+        if page is None:
+            page = pages[0] if pages else await context.new_page()
+
+        self._page = page
+        self._cdp_connected = True
+        self._last_error = None
+
+        await self._bind_dom_observer(page)
+
+        base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+        if "web.whatsapp.com" not in (page.url or ""):
+            await page.goto(base_url, wait_until="domcontentloaded", timeout=30_000)
+            await self._install_observer(page)
+
+    async def _disconnect_cdp(self) -> None:
+        self._cdp_connected = False
+        self._page = None
+        if self._browser is not None:
+            try:
+                await self._browser.close()
+            except Exception:
+                pass
+            self._browser = None
+        if self._playwright is not None:
+            try:
+                await self._playwright.stop()
+            except Exception:
+                pass
+            self._playwright = None
+
+    async def _bind_dom_observer(self, page: Any) -> None:
+        async def _on_dom_event(_source: Any, payload: dict[str, Any]) -> None:
+            event_type = payload.get("type")
+            if event_type == "incoming":
+                caller = str(payload.get("caller_name") or "WhatsApp Caller")
+                await self._emit(WhatsAppIncomingCallEvent(caller_name=caller))
+            elif event_type == "active":
+                await self._emit(WhatsAppCallConnectedEvent())
+            elif event_type == "ended":
+                reason = str(payload.get("reason") or "ended")
+                await self._emit(WhatsAppCallEndedEvent(reason=reason))
+
+        try:
+            await page.expose_binding("__wpCallEvent", _on_dom_event)
+        except Exception:
+            # Already exposed on persistent page across reconnects
+            pass
+
+        page.on("framenavigated", lambda _frame: asyncio.create_task(self._install_observer(page)))
+        await self._install_observer(page)
+
+    async def _install_observer(self, page: Any) -> None:
+        try:
+            await page.evaluate(
+                _OBSERVER_JS,
+                {
+                    "incoming_call_banner": list(
+                        self.selectors.call_controls.get("incoming_call_banner", ())
+                    ),
+                    "incoming_caller_name": list(
+                        self.selectors.call_controls.get("incoming_caller_name", ())
+                    ),
+                    "active_call_markers": list(
+                        self.selectors.call_controls.get("active_call_markers", ())
+                    ),
+                },
+            )
+        except Exception:
+            pass
+
+    async def _check_health_and_state(self) -> None:
+        assert self._page is not None
+        # Ping JS runtime to catch frozen renderer tabs
+        await asyncio.wait_for(self._page.evaluate("1"), timeout=4.0)
+        await self._install_observer(self._page)
+
+        # Auto-recover from "WhatsApp is open in another window -> Use Here"
+        use_here = await self._first_visible(
+            self.selectors.app_state.get("use_here_button", ()), timeout_ms=250
+        )
+        if use_here is not None:
+            logger.warning("Detected WhatsApp Web 'Use Here' conflict; auto-claiming session")
+            await self._set_link_state(WhatsAppLinkState.CONFLICT_USE_HERE)
+            await use_here.click()
+            return
+
+        if await self._first_visible(
+            self.selectors.app_state.get("logged_in_markers", ()), timeout_ms=250
+        ):
+            await self._set_link_state(WhatsAppLinkState.LINKED)
+            return
+
+        if await self._first_visible(
+            self.selectors.app_state.get("qr_canvas", ()), timeout_ms=250
+        ) or await self._first_visible(
+            self.selectors.linking_phone_number.get("link_with_phone_button", ()), timeout_ms=250
+        ):
+            await self._set_link_state(WhatsAppLinkState.NEEDS_LINK)
+            return
+
+        await self._set_link_state(WhatsAppLinkState.LOADING)
+
+    async def place_voice_call(self, e164_phone: str) -> CallAttemptResult:
+        if not self._cdp_connected or self._page is None:
+            return CallAttemptResult.FAILED
+        if self._link_state != WhatsAppLinkState.LINKED:
+            return CallAttemptResult.NOT_LINKED
+
+        url = self.selectors.send_url(e164_phone)
+        async with self._nav_lock:
+            try:
+                await self._page.goto(url, wait_until="domcontentloaded", timeout=20_000)
+                await self._install_observer(self._page)
+
+                deadline = asyncio.get_running_loop().time() + 15.0
+                while asyncio.get_running_loop().time() < deadline:
+                    invalid = await self._first_visible(
+                        self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
+                        timeout_ms=250,
+                    )
+                    if invalid is not None:
+                        ok_btn = await self._first_visible(
+                            self.selectors.chat_and_dial.get("dialog_ok_button", ()),
+                            timeout_ms=500,
+                        )
+                        if ok_btn is not None:
+                            await ok_btn.click()
+                        return CallAttemptResult.NOT_ON_WHATSAPP
+
+                    call_btn = await self._first_visible(
+                        self.selectors.chat_and_dial.get("voice_call_button", ()),
+                        timeout_ms=300,
+                    )
+                    if call_btn is not None:
+                        await call_btn.click()
+                        # Wait briefly for call UI markers to appear
+                        active = await self._first_visible(
+                            self.selectors.call_controls.get("active_call_markers", ()),
+                            timeout_ms=4000,
+                        )
+                        return (
+                            CallAttemptResult.RINGING
+                            if active is not None
+                            else CallAttemptResult.RINGING
+                        )
+
+                    await asyncio.sleep(0.25)
+
+                return CallAttemptResult.FAILED
+            except Exception as exc:
+                self._last_error = f"place_voice_call failed: {exc}"
+                logger.exception("place_voice_call failed for %s", e164_phone)
+                return CallAttemptResult.FAILED
+
+    async def answer_incoming_call(self) -> bool:
+        return await self._click_any(self.selectors.call_controls.get("accept_call_button", ()))
+
+    async def decline_incoming_call(self) -> bool:
+        return await self._click_any(self.selectors.call_controls.get("decline_call_button", ()))
+
+    async def end_call(self) -> bool:
+        return await self._click_any(self.selectors.call_controls.get("end_call_button", ()))
+
+    async def set_muted(self, muted: bool) -> bool:
+        # Click mute toggle if button label does not match desired state
+        if self._page is None:
+            return False
+        btn = await self._first_visible(
+            self.selectors.call_controls.get("mute_call_button", ()), timeout_ms=500
+        )
+        if btn is None:
+            return False
+        label = (await btn.get_attribute("aria-label") or "").lower()
+        is_currently_muted = "unmute" in label
+        if is_currently_muted != muted:
+            await btn.click()
+        return True
+
+    async def request_phone_pairing_code(self, e164_phone: str) -> str:
+        """Drive WhatsApp Web's 'Link with phone number' flow and return the 8-char code."""
+        if not self._cdp_connected or self._page is None:
+            raise RuntimeError("WhatsApp browser is not connected")
+
+        async with self._nav_lock:
+            base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+            if "web.whatsapp.com" not in (self._page.url or ""):
+                await self._page.goto(base_url, wait_until="domcontentloaded", timeout=20_000)
+
+            link_btn = await self._first_visible(
+                self.selectors.linking_phone_number.get("link_with_phone_button", ()),
+                timeout_ms=8000,
+            )
+            if link_btn is not None:
+                await link_btn.click()
+
+            phone_input = await self._first_visible(
+                self.selectors.linking_phone_number.get("phone_input", ()),
+                timeout_ms=8000,
+            )
+            if phone_input is None:
+                raise RuntimeError("Could not locate WhatsApp phone number input field")
+
+            await phone_input.click()
+            await phone_input.fill("")
+            await phone_input.fill(e164_phone)
+
+            next_btn = await self._first_visible(
+                self.selectors.linking_phone_number.get("next_button", ()),
+                timeout_ms=5000,
+            )
+            if next_btn is None:
+                raise RuntimeError("Could not locate WhatsApp 'Next' button")
+            await next_btn.click()
+
+            container = await self._first_visible(
+                self.selectors.linking_phone_number.get("pairing_code_container", ()),
+                timeout_ms=15_000,
+            )
+            if container is None:
+                raise RuntimeError("Timed out waiting for WhatsApp 8-character pairing code")
+
+            data_code = await container.get_attribute("data-link-code")
+            raw_text = data_code or (await container.inner_text())
+            chars = re.sub(r"[^A-Za-z0-9]", "", raw_text).upper()
+            if len(chars) < 8:
+                raise RuntimeError(f"Unexpected pairing code output: {json.dumps(raw_text)}")
+            return f"{chars[:4]}-{chars[4:8]}"
+
+    async def get_qr_code_png(self) -> bytes | None:
+        if not self._cdp_connected or self._page is None:
+            return None
+        if self._link_state == WhatsAppLinkState.LINKED:
+            return None
+
+        reload_btn = await self._first_visible(
+            self.selectors.app_state.get("qr_reload_button", ()), timeout_ms=200
+        )
+        if reload_btn is not None:
+            try:
+                await reload_btn.click()
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+
+        canvas = await self._first_visible(
+            self.selectors.app_state.get("qr_canvas", ()), timeout_ms=2000
+        )
+        if canvas is None:
+            return None
+        png: bytes = await canvas.screenshot(type="png")
+        return png
+
+    async def _first_visible(self, selectors: tuple[str, ...], *, timeout_ms: int = 1000) -> Any:
+        if self._page is None or not selectors:
+            return None
+        per_selector = max(100, timeout_ms // max(1, len(selectors)))
+        for sel in selectors:
+            try:
+                locator = self._page.locator(sel).first
+                if await locator.is_visible(timeout=per_selector):
+                    return locator
+            except Exception:
+                continue
+        return None
+
+    async def _click_any(self, selectors: tuple[str, ...]) -> bool:
+        target = await self._first_visible(selectors, timeout_ms=1500)
+        if target is None:
+            return False
+        try:
+            await target.click()
+            return True
+        except Exception:
+            return False
+
+    async def _set_link_state(self, state: WhatsAppLinkState) -> None:
+        if state != self._link_state:
+            self._link_state = state
+            await self._emit(WhatsAppLinkStateChangedEvent(state=state))
+
+    async def _emit(self, event: WhatsAppEvent) -> None:
+        if self._callback is not None:
+            try:
+                await self._callback(event)
+            except Exception:
+                logger.exception("Error dispatching WhatsApp event %r", event)

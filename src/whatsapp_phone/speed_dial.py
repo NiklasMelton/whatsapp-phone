@@ -1,0 +1,239 @@
+"""Speed dial store, service code routing, and E.164 phone normalization (+353 default)."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass
+from enum import StrEnum
+from pathlib import Path
+from typing import Any
+
+from whatsapp_phone.config import atomic_write_json, resolve_state_dir
+
+
+class DialKind(StrEnum):
+    PHONE = "phone"
+    SPEED_DIAL = "speed_dial"
+    SERVICE_STATUS = "service_status"  # *0# -> speak device status & IP
+    SERVICE_WIFI_SETUP = "service_wifi_setup"  # **999# -> start Wi-Fi setup AP
+    INVALID = "invalid"
+
+
+@dataclass(frozen=True, slots=True)
+class SpeedDialEntry:
+    key: str
+    name: str
+    phone: str  # Normalized E.164, e.g. "+353871234567"
+
+
+@dataclass(frozen=True, slots=True)
+class DialResolution:
+    kind: DialKind
+    raw_input: str
+    e164: str | None = None
+    display_name: str | None = None
+    speed_dial_key: str | None = None
+    reason: str | None = None
+
+    @property
+    def phone_digits(self) -> str | None:
+        """Return E.164 digits without leading '+' for https://web.whatsapp.com/send?phone=..."""
+        if not self.e164:
+            return None
+        return self.e164.lstrip("+")
+
+
+_SERVICE_CODES: dict[str, DialKind] = {
+    "*0#": DialKind.SERVICE_STATUS,
+    "*0": DialKind.SERVICE_STATUS,
+    "**999#": DialKind.SERVICE_WIFI_SETUP,
+    "**999": DialKind.SERVICE_WIFI_SETUP,
+}
+
+
+def normalize_phone_number(raw: str, default_country_code: str = "+353") -> str | None:
+    """Normalize a dialed or entered phone number into strict E.164 (+<7..15 digits>).
+
+    Handles Irish (+353) and European conventions cleanly:
+      - Leading '+' kept as-is: "+353 87 123 4567" -> "+353871234567"
+      - Leading '00' international exit code: "0044 7911 123456" -> "+447911123456"
+      - Leading '011' when default country code is +1: "011353..." -> "+353..."
+      - Leading national trunk '0' (e.g. Irish 087..., 01..., 021...): strips '0' and prepends CC
+      - Bare local number (7..11 digits): prepends default country code
+    """
+    cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
+
+    cleaned = raw.strip()
+    # Cell2Jack / handsets may append ';' or '#' as a send terminator
+    cleaned = cleaned.rstrip(";#").strip()
+    if not cleaned:
+        return None
+
+    # Reject non-dialable star/hash codes here (handled separately as service codes)
+    if "*" in cleaned or "#" in cleaned:
+        return None
+
+    has_plus = cleaned.startswith("+")
+    digits = re.sub(r"\D", "", cleaned)
+    if not digits:
+        return None
+
+    if has_plus:
+        candidate = digits
+    elif digits.startswith("00") and len(digits) > 4:
+        candidate = digits[2:]
+    elif cc_digits == "1" and digits.startswith("011") and len(digits) > 6:
+        candidate = digits[3:]
+    elif digits.startswith("0") and len(digits) >= 7:
+        # Strip national trunk prefix '0' (e.g. Irish 0871234567 -> 353871234567)
+        candidate = cc_digits + digits.lstrip("0")
+    elif digits.startswith(cc_digits) and len(digits) >= len(cc_digits) + 7:
+        # User already entered country code without '+' (e.g. 353871234567)
+        candidate = digits
+    elif 7 <= len(digits) <= 11:
+        candidate = cc_digits + digits
+    else:
+        return None
+
+    # ITU-T E.164 allows 7 to 15 digits (no leading zero in country code)
+    if not (7 <= len(candidate) <= 15) or candidate.startswith("0"):
+        return None
+
+    return f"+{candidate}"
+
+
+class SpeedDialStore:
+    """Manages speed dial entries under <state_dir>/speed_dial.json with atomic writes."""
+
+    def __init__(self, state_dir: Path | str | None = None) -> None:
+        self.state_dir = resolve_state_dir(state_dir)
+        self.path = self.state_dir / "speed_dial.json"
+
+    def list_entries(self) -> list[SpeedDialEntry]:
+        if not self.path.is_file():
+            return []
+        try:
+            raw = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return []
+        entries_raw = raw.get("entries", []) if isinstance(raw, dict) else []
+        entries: list[SpeedDialEntry] = []
+        for item in entries_raw:
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key", "")).strip()
+            name = str(item.get("name", "")).strip()
+            phone = str(item.get("phone", "")).strip()
+            if key and phone:
+                entries.append(SpeedDialEntry(key=key, name=name or phone, phone=phone))
+        return sorted(entries, key=lambda e: (len(e.key), e.key))
+
+    def save_entries(self, entries: list[SpeedDialEntry]) -> None:
+        payload: dict[str, Any] = {
+            "entries": [asdict(entry) for entry in sorted(entries, key=lambda e: (len(e.key), e.key))]
+        }
+        atomic_write_json(self.path, payload)
+
+    def upsert(
+        self,
+        key: str,
+        name: str,
+        phone: str,
+        default_country_code: str = "+353",
+    ) -> SpeedDialEntry:
+        clean_key = re.sub(r"\D", "", key.strip())
+        if not clean_key or len(clean_key) > 4:
+            raise ValueError("Speed dial key must be 1 to 4 digits (e.g. '1' or '12').")
+        normalized = normalize_phone_number(phone, default_country_code=default_country_code)
+        if not normalized:
+            raise ValueError(f"Invalid phone number: {phone!r}")
+        clean_name = name.strip() or normalized
+
+        existing = [e for e in self.list_entries() if e.key != clean_key]
+        entry = SpeedDialEntry(key=clean_key, name=clean_name, phone=normalized)
+        existing.append(entry)
+        self.save_entries(existing)
+        return entry
+
+    def delete(self, key: str) -> bool:
+        clean_key = re.sub(r"\D", "", key.strip())
+        entries = self.list_entries()
+        remaining = [e for e in entries if e.key != clean_key]
+        if len(remaining) == len(entries):
+            return False
+        self.save_entries(remaining)
+        return True
+
+    def lookup_by_key(self, key: str) -> SpeedDialEntry | None:
+        clean_key = key.strip().rstrip(";#")
+        for entry in self.list_entries():
+            if entry.key == clean_key:
+                return entry
+        return None
+
+    def lookup_name_by_phone(
+        self, phone: str, default_country_code: str = "+353"
+    ) -> str | None:
+        normalized = normalize_phone_number(phone, default_country_code=default_country_code)
+        if not normalized:
+            return None
+        for entry in self.list_entries():
+            if entry.phone == normalized:
+                return entry.name
+        return None
+
+
+def resolve_dial_input(
+    raw_digits: str,
+    speed_dial: SpeedDialStore,
+    default_country_code: str = "+353",
+) -> DialResolution:
+    """Resolve raw digits dialed from the handset (via ATD<digits>;).
+
+    Priority order:
+      1. Special service codes (*0#, **999#)
+      2. Exact speed dial key match (with optional trailing '#')
+      3. Standard E.164 phone normalization using default_country_code
+    """
+    cleaned = raw_digits.strip().rstrip(";").replace(" ", "")
+    if not cleaned:
+        return DialResolution(
+            kind=DialKind.INVALID,
+            raw_input=raw_digits,
+            reason="Empty dial string",
+        )
+
+    service_kind = _SERVICE_CODES.get(cleaned)
+    if service_kind is not None:
+        return DialResolution(kind=service_kind, raw_input=raw_digits)
+
+    key_candidate = cleaned.rstrip("#")
+    if key_candidate.isdigit():
+        entry = speed_dial.lookup_by_key(key_candidate)
+        if entry is not None:
+            return DialResolution(
+                kind=DialKind.SPEED_DIAL,
+                raw_input=raw_digits,
+                e164=entry.phone,
+                display_name=entry.name,
+                speed_dial_key=entry.key,
+            )
+
+    normalized = normalize_phone_number(cleaned, default_country_code=default_country_code)
+    if normalized is None:
+        return DialResolution(
+            kind=DialKind.INVALID,
+            raw_input=raw_digits,
+            reason=f"Could not parse '{raw_digits}' as a valid phone number or speed dial key",
+        )
+
+    known_name = speed_dial.lookup_name_by_phone(
+        normalized, default_country_code=default_country_code
+    )
+    return DialResolution(
+        kind=DialKind.PHONE,
+        raw_input=raw_digits,
+        e164=normalized,
+        display_name=known_name or normalized,
+    )

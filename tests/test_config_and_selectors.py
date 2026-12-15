@@ -1,0 +1,61 @@
+"""Tests for power-loss-safe config persistence and selectors.json validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from whatsapp_phone import get_version
+from whatsapp_phone.config import AppConfig, ConfigStore, DEFAULT_GITHUB_REPO
+from whatsapp_phone.whatsapp.selectors import load_selectors
+
+
+def test_default_config_targets_ireland_and_owner_repo(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path)
+    cfg = store.load()
+    assert cfg.default_country_code == "+353"
+    assert cfg.timezone == "Europe/Dublin"
+    assert cfg.updater.github_repo == DEFAULT_GITHUB_REPO == "Niklasmelton/whatsapp-phone"
+    assert cfg.bluetooth.device_name_prefix == "Cell2Jack"
+    assert cfg.wifi.ap_ssid == "WhatsAppPhone-Setup"
+    assert cfg.wifi.ap_ip == "192.168.4.1"
+
+
+def test_atomic_config_roundtrip_and_bounds(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path)
+    cfg = AppConfig(default_country_code="44")
+    cfg.audio.speaker_volume = 1.2
+    cfg.audio.mic_gain = 0.7
+    cfg.audio.sco_codec = "cvsd"
+    store.save(cfg)
+
+    assert store.path.is_file()
+    # Ensure no lingering temp files
+    assert [p.name for p in tmp_path.iterdir()] == ["config.json"]
+
+    reloaded = store.load()
+    assert reloaded.default_country_code == "+44"
+    assert reloaded.audio.speaker_volume == pytest.approx(1.2)
+    assert reloaded.audio.mic_gain == pytest.approx(0.7)
+    assert reloaded.audio.sco_codec == "cvsd"
+
+
+def test_corrupted_config_falls_back_safely(tmp_path: Path) -> None:
+    store = ConfigStore(tmp_path)
+    store.path.write_text("{corrupted-json", encoding="utf-8")
+    cfg = store.load()
+    assert cfg.default_country_code == "+353"
+
+
+def test_selectors_json_loads_and_formats_send_url() -> None:
+    bundle = load_selectors()
+    assert bundle.schema_version >= 1
+    assert bundle.send_url("+353 87 123 4567") == "https://web.whatsapp.com/send?phone=353871234567"
+    assert bundle.chat_and_dial["voice_call_button"]
+    assert bundle.linking_phone_number["pairing_code_container"]
+    assert bundle.call_controls["incoming_call_banner"]
+
+
+def test_version_file_readable() -> None:
+    assert get_version() == "0.1.0"

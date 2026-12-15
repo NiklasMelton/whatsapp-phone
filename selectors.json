@@ -1,0 +1,115 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-14",
+  "notes": "Externalized WhatsApp Web DOM selectors. Ship selector-only fixes via GitHub Releases without touching call logic.",
+  "urls": {
+    "base": "https://web.whatsapp.com/",
+    "send_phone": "https://web.whatsapp.com/send?phone={phone_digits}"
+  },
+  "app_state": {
+    "logged_in_markers": [
+      "#pane-side",
+      "[data-testid='chat-list']",
+      "div[aria-label='Chat list']"
+    ],
+    "qr_canvas": [
+      "canvas[aria-label*='Scan']",
+      "div[data-ref] canvas",
+      "canvas"
+    ],
+    "qr_container_data_ref": [
+      "div[data-ref]"
+    ],
+    "qr_reload_button": [
+      "button[aria-label*='Reload QR']",
+      "span[data-icon='refresh-large']"
+    ],
+    "use_here_button": [
+      "button:has-text('Use Here')",
+      "div[role='button']:has-text('Use Here')"
+    ],
+    "loading_markers": [
+      "progress",
+      "[data-testid='startup']"
+    ]
+  },
+  "linking_phone_number": {
+    "link_with_phone_button": [
+      "span[role='button']:has-text('Link with phone number')",
+      "button:has-text('Link with phone number')",
+      "div[role='button']:has-text('Link with phone number')"
+    ],
+    "phone_input": [
+      "input[aria-label*='phone number']",
+      "input[type='text'][aria-label*='Phone']",
+      "input[type='tel']"
+    ],
+    "next_button": [
+      "button:has-text('Next')",
+      "div[role='button']:has-text('Next')"
+    ],
+    "pairing_code_container": [
+      "[data-link-code]",
+      "div[aria-label*='Enter code on phone']",
+      "div[aria-details*='link-device-phone-number-code']"
+    ]
+  },
+  "chat_and_dial": {
+    "chat_header_title": [
+      "#main header span[dir='auto'][title]",
+      "#main header [data-testid='conversation-info-header-chat-title']",
+      "#main header span[dir='auto']"
+    ],
+    "voice_call_button": [
+      "#main header button[aria-label*='Voice call']",
+      "#main header div[role='button'][aria-label*='Voice call']",
+      "#main header span[data-icon='call']",
+      "#main header span[data-icon='voice-call']"
+    ],
+    "invalid_number_dialog": [
+      "div[role='dialog']:has-text('Phone number shared via url is invalid')",
+      "div[data-animate-modal-popup='true']:has-text('invalid')"
+    ],
+    "dialog_ok_button": [
+      "div[role='dialog'] button:has-text('OK')",
+      "div[data-animate-modal-popup='true'] button:has-text('OK')"
+    ]
+  },
+  "call_controls": {
+    "incoming_call_banner": [
+      "[data-testid='incoming-call-banner']",
+      "div[aria-label*='Incoming voice call']",
+      "div[aria-label*='Incoming call']"
+    ],
+    "incoming_caller_name": [
+      "[data-testid='incoming-call-banner'] span[dir='auto']",
+      "div[aria-label*='Incoming'] span[dir='auto']"
+    ],
+    "accept_call_button": [
+      "button[aria-label*='Accept']",
+      "div[role='button'][aria-label*='Accept']",
+      "button[title*='Accept']"
+    ],
+    "decline_call_button": [
+      "button[aria-label*='Decline']",
+      "button[aria-label*='Reject']",
+      "div[role='button'][aria-label*='Decline']"
+    ],
+    "end_call_button": [
+      "button[aria-label*='End call']",
+      "button[aria-label*='Hang up']",
+      "div[role='button'][aria-label*='End call']",
+      "span[data-icon='end-call']"
+    ],
+    "mute_call_button": [
+      "button[aria-label*='Mute']",
+      "button[aria-label*='Unmute']",
+      "div[role='button'][aria-label*='Mute']"
+    ],
+    "active_call_markers": [
+      "button[aria-label*='End call']",
+      "div[aria-label*='Voice call']",
+      "[data-testid='call-window']"
+    ]
+  }
+}

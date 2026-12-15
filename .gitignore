@@ -1,0 +1,25 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Native build artifacts
+native/sco_bridge/wp-sco-bridge
+native/sco_bridge/*.o
+
+# Runtime / local dev state
+.local-state/
+*.log
+.DS_Store
+legacy/macos-prototype/wa-phone

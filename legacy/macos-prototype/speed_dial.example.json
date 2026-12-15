@@ -1,0 +1,16 @@
+{
+  "bluetoothAudioDevice": "Cell2Jack",
+  "defaultCountryCode": "1",
+  "entries": [
+    {
+      "key": "1",
+      "name": "Example Contact",
+      "phone": "+15551234567"
+    },
+    {
+      "key": "2",
+      "name": "Second Contact",
+      "phone": "+15559876543"
+    }
+  ]
+}

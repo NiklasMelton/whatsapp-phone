@@ -1,0 +1,394 @@
+"""FastAPI passwordless local Admin Web UI, health API, and captive portal handler.
+
+Zero external CDN dependencies so the entire UI renders cleanly offline while in
+WhatsAppPhone-Setup AP mode (192.168.4.1).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import logging
+import subprocess
+import time
+import zipfile
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any
+
+from whatsapp_phone import get_version
+from whatsapp_phone.audio import PromptPlayer
+from whatsapp_phone.config import AppConfig, ConfigStore, atomic_write_json
+from whatsapp_phone.hfp.interface import HFPBackend
+from whatsapp_phone.speed_dial import SpeedDialStore, normalize_phone_number
+from whatsapp_phone.state_machine import CallOrchestrator
+from whatsapp_phone.whatsapp.interface import WhatsAppController, WhatsAppLinkState
+from whatsapp_phone.wifi.manager import WiFiManager, wifi_connect_result_to_dict
+
+logger = logging.getLogger(__name__)
+
+_WEB_DIR = Path(__file__).resolve().parent
+_TEMPLATES_DIR = _WEB_DIR / "templates"
+_STATIC_DIR = _WEB_DIR / "static"
+
+
+@dataclass(slots=True)
+class AppServices:
+    """Shared in-process service references for the Web UI and health API."""
+
+    config_store: ConfigStore
+    speed_dial: SpeedDialStore
+    orchestrator: CallOrchestrator
+    hfp: HFPBackend
+    whatsapp: WhatsAppController
+    prompts: PromptPlayer
+    wifi: WiFiManager
+    state_dir: Path
+    started_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.started_at == 0.0:
+            self.started_at = time.time()
+
+    def build_status_payload(self) -> dict[str, Any]:
+        cfg = self.orchestrator.config
+        call_snap = self.orchestrator.snapshot()
+        handset = self.hfp.status()
+        wa = self.whatsapp.status()
+        wifi = self.wifi.cached_status()
+        updater_state = self._read_updater_state()
+
+        return {
+            "version": get_version(),
+            "uptime_sec": int(max(0.0, time.time() - self.started_at)),
+            "call": {
+                "state": call_snap.state.value,
+                "peer_name": call_snap.peer_name,
+                "peer_number": call_snap.peer_number,
+                "last_dialed_number": call_snap.last_dialed_number,
+                "last_dialed_name": call_snap.last_dialed_name,
+                "busy_for_update": call_snap.busy_for_update,
+            },
+            "handset": asdict(handset),
+            "whatsapp": {
+                "link_state": wa.link_state.value,
+                "linked": wa.link_state == WhatsAppLinkState.LINKED,
+                "cdp_connected": wa.cdp_connected,
+                "last_error": wa.last_error,
+            },
+            "wifi": asdict(wifi),
+            "settings": {
+                "default_country_code": cfg.default_country_code,
+                "speaker_volume": cfg.audio.speaker_volume,
+                "mic_gain": cfg.audio.mic_gain,
+                "sco_codec": cfg.audio.sco_codec,
+                "github_repo": cfg.updater.github_repo,
+            },
+            "updater": updater_state,
+        }
+
+    def build_health_payload(self) -> dict[str, Any]:
+        """Machine-readable health gate checked by atomic_updater after every restart."""
+        status = self.build_status_payload()
+        wa_cdp = bool(status["whatsapp"]["cdp_connected"])
+        return {
+            "ok": True,
+            "version": status["version"],
+            "call_state": status["call"]["state"],
+            "busy_for_update": status["call"]["busy_for_update"],
+            "cdp_connected": wa_cdp,
+            "whatsapp_link_state": status["whatsapp"]["link_state"],
+            "handset_connected": status["handset"]["connected"],
+            "wifi_connected": status["wifi"]["connected"],
+            "ap_mode": status["wifi"]["ap_mode"],
+        }
+
+    def build_diagnostics_zip(self) -> bytes:
+        """Build a sanitized diagnostic ZIP bundle.
+
+        Strictly EXCLUDES chrome-profile (WhatsApp session/keys) and any Wi-Fi PSKs.
+        """
+        buf = io.BytesIO()
+        status = self.build_status_payload()
+        cfg = self.config_store.load().to_dict()
+        entries = self.speed_dial.list_entries()
+
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("status.json", json.dumps(status, indent=2) + "\n")
+            zf.writestr("config_sanitized.json", json.dumps(cfg, indent=2) + "\n")
+            zf.writestr(
+                "speed_dial_summary.json",
+                json.dumps({"count": len(entries), "keys": [e.key for e in entries]}, indent=2)
+                + "\n",
+            )
+            zf.writestr(
+                "updater_state.json",
+                json.dumps(self._read_updater_state(), indent=2) + "\n",
+            )
+            zf.writestr("recent_logs.txt", _collect_recent_logs())
+
+        return buf.getvalue()
+
+    def _read_updater_state(self) -> dict[str, Any]:
+        path = self.state_dir / "updater_state.json"
+        if not path.is_file():
+            return {"status": "idle", "last_checked": None, "available_version": None}
+        try:
+            raw: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+            return raw
+        except (OSError, json.JSONDecodeError):
+            return {"status": "unknown", "last_checked": None, "available_version": None}
+
+    def save_config(self, cfg: AppConfig) -> None:
+        self.orchestrator.config = cfg
+        self.config_store.save(cfg)
+
+    def trigger_update_apply_request(self) -> None:
+        """Write atomic trigger file watched by systemd/root updater helper."""
+        atomic_write_json(
+            self.state_dir / "update_request.json",
+            {"requested_at": int(time.time()), "action": "apply_latest"},
+        )
+
+
+def _collect_recent_logs() -> str:
+    """Collect recent sanitized journalctl output on Linux; graceful fallback elsewhere."""
+    try:
+        proc = subprocess.run(
+            [
+                "journalctl",
+                "-u",
+                "whatsapp-phone*",
+                "-n",
+                "250",
+                "--no-pager",
+                "-o",
+                "short-iso",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "journalctl logs not available on this host.\n"
+
+
+def create_app(services: AppServices) -> Any:
+    """Create the FastAPI application wired to AppServices."""
+    from fastapi import FastAPI, HTTPException, Request
+    from fastapi.responses import (
+        HTMLResponse,
+        JSONResponse,
+        RedirectResponse,
+        Response,
+    )
+    from fastapi.staticfiles import StaticFiles
+    from fastapi.templating import Jinja2Templates
+
+    app = FastAPI(title="WhatsApp Phone", version=get_version())
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
+    templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+
+    # --- Captive Portal Auto-Popup Endpoints (iOS, Android, Windows) ---
+    @app.get("/hotspot-detect.html")
+    @app.get("/generate_204")
+    @app.get("/gen_204")
+    @app.get("/connecttest.txt")
+    @app.get("/ncsi.txt")
+    @app.get("/redirect")
+    async def captive_portal_redirect() -> Response:
+        wifi = services.wifi.cached_status()
+        target = f"http://{wifi.ip_address or '192.168.4.1'}/"
+        return RedirectResponse(url=target, status_code=302)
+
+    @app.get("/", response_class=HTMLResponse)
+    async def index(request: Request) -> Response:
+        return templates.TemplateResponse(
+            request=request,
+            name="index.html",
+            context={
+                "status": services.build_status_payload(),
+                "speed_dial": [asdict(e) for e in services.speed_dial.list_entries()],
+            },
+        )
+
+    @app.get("/api/health")
+    async def api_health() -> dict[str, Any]:
+        return services.build_health_payload()
+
+    @app.get("/api/status")
+    async def api_status() -> dict[str, Any]:
+        await services.wifi.refresh_status()
+        return services.build_status_payload()
+
+    # --- WhatsApp Linking (8-char code & QR) ---
+    @app.post("/api/whatsapp/pair-code")
+    async def api_whatsapp_pair_code(payload: dict[str, Any]) -> dict[str, Any]:
+        raw_phone = str(payload.get("phone", "")).strip()
+        e164 = normalize_phone_number(
+            raw_phone, default_country_code=services.orchestrator.config.default_country_code
+        )
+        if not e164:
+            raise HTTPException(
+                status_code=400,
+                detail="Please enter a valid phone number (e.g. 087 123 4567 or +353871234567).",
+            )
+        try:
+            code = await services.whatsapp.request_phone_pairing_code(e164)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return {"phone": e164, "code": code}
+
+    @app.get("/api/whatsapp/qr.png")
+    async def api_whatsapp_qr() -> Response:
+        png = await services.whatsapp.get_qr_code_png()
+        if not png:
+            raise HTTPException(status_code=404, detail="QR code not currently available")
+        return Response(
+            content=png,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    # --- Speed Dial CRUD ---
+    @app.get("/api/speed-dial")
+    async def api_list_speed_dial() -> dict[str, Any]:
+        return {"entries": [asdict(e) for e in services.speed_dial.list_entries()]}
+
+    @app.post("/api/speed-dial")
+    async def api_upsert_speed_dial(payload: dict[str, Any]) -> dict[str, Any]:
+        key = str(payload.get("key", "")).strip()
+        name = str(payload.get("name", "")).strip()
+        phone = str(payload.get("phone", "")).strip()
+        try:
+            entry = services.speed_dial.upsert(
+                key,
+                name,
+                phone,
+                default_country_code=services.orchestrator.config.default_country_code,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"entry": asdict(entry)}
+
+    @app.delete("/api/speed-dial/{key}")
+    async def api_delete_speed_dial(key: str) -> dict[str, Any]:
+        deleted = services.speed_dial.delete(key)
+        if not deleted:
+            raise HTTPException(status_code=404, detail=f"Speed dial '{key}' not found")
+        return {"deleted": True, "key": key}
+
+    # --- Settings & Handset Controls ---
+    @app.post("/api/settings/country-code")
+    async def api_set_country_code(payload: dict[str, Any]) -> dict[str, Any]:
+        raw = str(payload.get("default_country_code", "")).strip()
+        digits = "".join(ch for ch in raw if ch.isdigit())
+        if not digits or len(digits) > 4:
+            raise HTTPException(status_code=400, detail="Enter a valid country code like +353")
+        cfg = services.config_store.load()
+        cfg.default_country_code = f"+{digits}"
+        services.save_config(cfg)
+        return {"default_country_code": cfg.default_country_code}
+
+    @app.post("/api/settings/audio")
+    async def api_set_audio(payload: dict[str, Any]) -> dict[str, Any]:
+        cfg = services.config_store.load()
+        if "speaker_volume" in payload:
+            cfg.audio.speaker_volume = max(0.0, min(1.5, float(payload["speaker_volume"])))
+            await services.prompts.set_speaker_volume(cfg.audio.speaker_volume)
+        if "mic_gain" in payload:
+            cfg.audio.mic_gain = max(0.0, min(1.5, float(payload["mic_gain"])))
+            await services.prompts.set_mic_gain(cfg.audio.mic_gain)
+        services.save_config(cfg)
+        return {
+            "speaker_volume": cfg.audio.speaker_volume,
+            "mic_gain": cfg.audio.mic_gain,
+        }
+
+    @app.post("/api/handset/test-ring")
+    async def api_test_ring() -> dict[str, Any]:
+        if services.orchestrator.is_busy_for_update:
+            raise HTTPException(status_code=409, detail="Cannot test ring while a call is active.")
+        asyncio.create_task(services.hfp.test_ring(duration_sec=4.0))
+        return {"ok": True, "message": "Ringing handset for 4 seconds."}
+
+    # --- Wi-Fi Setup ---
+    @app.get("/api/wifi/scan")
+    async def api_wifi_scan() -> dict[str, Any]:
+        nets = await services.wifi.scan_networks()
+        return {"networks": [asdict(n) for n in nets]}
+
+    @app.post("/api/wifi/connect")
+    async def api_wifi_connect(payload: dict[str, Any]) -> dict[str, Any]:
+        ssid = str(payload.get("ssid", "")).strip()
+        password = str(payload.get("password", ""))
+        if not ssid:
+            raise HTTPException(status_code=400, detail="Please select or enter a Wi-Fi name.")
+        result = await services.wifi.connect_with_rollback(ssid, password)
+        return wifi_connect_result_to_dict(result)
+
+    @app.post("/api/wifi/start-ap")
+    async def api_wifi_start_ap() -> dict[str, Any]:
+        st = await services.wifi.start_ap_mode()
+        return asdict(st)
+
+    # --- Diagnostics & Updates ---
+    @app.get("/api/diagnostics.zip")
+    async def api_diagnostics() -> Response:
+        blob = services.build_diagnostics_zip()
+        return Response(
+            content=blob,
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": 'attachment; filename="whatsapp-phone-diagnostics.zip"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.post("/api/updates/check")
+    async def api_check_updates() -> dict[str, Any]:
+        from whatsapp_phone.updater.release_client import GitHubReleaseClient
+
+        cfg = services.config_store.load()
+        client = GitHubReleaseClient(cfg.updater.github_repo)
+        current = get_version()
+        try:
+            release = await client.fetch_latest_release()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "current_version": current,
+                "update_available": False,
+                "message": f"Could not check GitHub Releases: {exc}",
+            }
+
+        available = release is not None and release.version != current
+        return {
+            "ok": True,
+            "current_version": current,
+            "latest_version": release.version if release else current,
+            "update_available": available,
+            "release_notes": release.body if release else "",
+        }
+
+    @app.post("/api/updates/apply")
+    async def api_apply_update() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "A call is active. Update deferred until idle."},
+            )
+        services.trigger_update_apply_request()
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": "Update scheduled. The phone will update automatically if a newer version is ready.",
+            }
+        )
+
+    return app

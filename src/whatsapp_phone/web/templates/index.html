@@ -1,0 +1,140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WhatsApp Phone</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <h1>WhatsApp Phone</h1>
+    <span class="badge" id="version-badge">v{{ status.version }}</span>
+  </header>
+
+  <main class="container">
+    <!-- Live Status Cards -->
+    <section class="grid-status">
+      <div class="stat-card" id="card-wifi">
+        <div class="stat-label">Wi-Fi</div>
+        <div class="stat-value" id="stat-wifi">{{ status.wifi.ssid or "Not Connected" }}</div>
+        <div class="stat-sub" id="stat-wifi-sub">{{ status.wifi.ip_address or "Setup Mode" }}</div>
+      </div>
+      <div class="stat-card" id="card-handset">
+        <div class="stat-label">Landline Handset</div>
+        <div class="stat-value" id="stat-handset">{{ "Connected" if status.handset.connected else "Disconnected" }}</div>
+        <div class="stat-sub" id="stat-handset-sub">{{ status.handset.device_name or "Waiting for Cell2Jack" }}</div>
+      </div>
+      <div class="stat-card" id="card-wa">
+        <div class="stat-label">WhatsApp</div>
+        <div class="stat-value" id="stat-wa">{{ "Linked & Ready" if status.whatsapp.linked else "Needs Linking" }}</div>
+        <div class="stat-sub" id="stat-wa-sub">{{ status.call.state }}</div>
+      </div>
+    </section>
+
+    <!-- WhatsApp Linking -->
+    <section class="card" id="section-link">
+      <h2>Link WhatsApp Account</h2>
+      <p class="hint">
+        Link using the phone number on this very phone (easiest), or scan a QR code from another device.
+      </p>
+      <div class="tabs">
+        <button class="tab active" data-tab="pair-code">8-Digit Phone Code (Recommended)</button>
+        <button class="tab" data-tab="qr-code">Scan QR Code</button>
+      </div>
+
+      <div class="tab-panel active" id="tab-pair-code">
+        <form id="pair-code-form" class="row-form">
+          <input type="tel" id="pair-phone" placeholder="e.g. 087 123 4567" autocomplete="tel" required>
+          <button type="submit" class="btn primary">Get 8-Character Code</button>
+        </form>
+        <div id="pair-code-result" class="code-box hidden"></div>
+        <ol class="steps">
+          <li>Open <strong>WhatsApp</strong> on your phone &rarr; <strong>Linked Devices</strong> &rarr; <strong>Link a Device</strong>.</li>
+          <li>Tap <strong>Link with phone number instead</strong> at the bottom.</li>
+          <li>Type the 8-character code shown above.</li>
+        </ol>
+      </div>
+
+      <div class="tab-panel" id="tab-qr-code">
+        <div class="qr-wrap">
+          <img id="qr-img" alt="WhatsApp QR Code" class="hidden">
+          <div id="qr-msg" class="hint">Tap below to load the current QR code.</div>
+        </div>
+        <button type="button" id="btn-refresh-qr" class="btn">Refresh QR Code</button>
+      </div>
+    </section>
+
+    <!-- Speed Dial -->
+    <section class="card">
+      <h2>Speed Dial</h2>
+      <p class="hint">Pick up the landline handset and dial the shortcut key (e.g. <strong>1</strong>) to call immediately.</p>
+      <div id="speed-dial-list" class="list"></div>
+      <form id="speed-dial-form" class="grid-form">
+        <input type="text" id="sd-key" placeholder="Key (e.g. 1)" maxlength="4" required>
+        <input type="text" id="sd-name" placeholder="Name (e.g. Niklas)" required>
+        <input type="tel" id="sd-phone" placeholder="Phone (e.g. 087 123 4567)" required>
+        <button type="submit" class="btn primary">Save Shortcut</button>
+      </form>
+      <div id="sd-msg" class="feedback"></div>
+    </section>
+
+    <!-- Phone & Handset Audio -->
+    <section class="card">
+      <h2>Handset &amp; Country Settings</h2>
+      <form id="country-form" class="row-form">
+        <label for="country-code">Default Country Code</label>
+        <input type="text" id="country-code" value="{{ status.settings.default_country_code }}" maxlength="5">
+        <button type="submit" class="btn">Save</button>
+      </form>
+
+      <div class="slider-group">
+        <label>Handset Ear Volume: <strong id="vol-val">{{ (status.settings.speaker_volume * 100)|int }}%</strong></label>
+        <input type="range" id="speaker-volume" min="20" max="140" value="{{ (status.settings.speaker_volume * 100)|int }}">
+      </div>
+      <div class="slider-group">
+        <label>Handset Mic Volume: <strong id="mic-val">{{ (status.settings.mic_gain * 100)|int }}%</strong></label>
+        <input type="range" id="mic-gain" min="20" max="140" value="{{ (status.settings.mic_gain * 100)|int }}">
+      </div>
+
+      <div class="btn-row">
+        <button type="button" id="btn-test-ring" class="btn primary">Test Ring Handset</button>
+      </div>
+      <div id="audio-msg" class="feedback"></div>
+    </section>
+
+    <!-- Wi-Fi Setup -->
+    <section class="card">
+      <h2>Wi-Fi Settings</h2>
+      <p class="hint">
+        If a new Wi-Fi password fails, the phone automatically returns to the <strong>WhatsAppPhone-Setup</strong> network so it can never get locked out.
+      </p>
+      <button type="button" id="btn-scan-wifi" class="btn">Scan Nearby Wi-Fi Networks</button>
+      <form id="wifi-form" class="stack-form">
+        <select id="wifi-select">
+          <option value="">-- Choose a Wi-Fi network --</option>
+        </select>
+        <input type="text" id="wifi-ssid" placeholder="Or type Wi-Fi name manually" required>
+        <input type="password" id="wifi-pass" placeholder="Wi-Fi Password">
+        <button type="submit" class="btn primary">Connect to Wi-Fi</button>
+      </form>
+      <div id="wifi-msg" class="feedback"></div>
+    </section>
+
+    <!-- Software Updates & Diagnostics -->
+    <section class="card">
+      <h2>Software Updates &amp; Support</h2>
+      <p class="hint">Updates install automatically overnight at 4:00 AM (never during a call) and automatically roll back if anything fails.</p>
+      <div class="btn-row">
+        <button type="button" id="btn-check-update" class="btn">Check for Update</button>
+        <button type="button" id="btn-apply-update" class="btn primary hidden">Install Update Now</button>
+        <a href="/api/diagnostics.zip" class="btn">Download Diagnostics</a>
+      </div>
+      <div id="update-msg" class="feedback"></div>
+      <p class="hint small">Handset codes: dial <strong>*0#</strong> to hear IP address, dial <strong>**999#</strong> to restart Wi-Fi setup hotspot.</p>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

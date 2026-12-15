@@ -1,0 +1,57 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install & verify
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          ruff check src tests
+          mypy src
+          pytest -v
+
+  package-arm64:
+    needs: verify
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ARM64 native build tools & TTS
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential libbluetooth-dev libpulse-dev libsbc-dev espeak-ng
+      - name: Build ARM64 wp-sco-bridge & offline voice prompts
+        run: |
+          make -C native/sco_bridge
+          python3 scripts/generate_prompts.py
+      - name: Package versioned release tarball and SHA256SUMS
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          echo "${VERSION}" > VERSION
+          PKG_DIR="whatsapp-phone-${VERSION}"
+          mkdir -p "dist/${PKG_DIR}"
+          cp -r VERSION pyproject.toml README.md selectors.json src assets native install scripts "dist/${PKG_DIR}/"
+          tar -C dist -czf "dist/whatsapp-phone-${VERSION}.tar.gz" "${PKG_DIR}"
+          (cd dist && sha256sum "whatsapp-phone-${VERSION}.tar.gz" > SHA256SUMS)
+          cat dist/SHA256SUMS
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/whatsapp-phone-*.tar.gz
+            dist/SHA256SUMS

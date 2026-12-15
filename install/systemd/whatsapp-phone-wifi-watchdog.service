@@ -1,0 +1,16 @@
+[Unit]
+Description=WhatsApp Phone Wi-Fi Boot Watchdog & Captive Portal AP
+After=NetworkManager.service
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+User=root
+Environment=WHATSAPP_PHONE_STATE_DIR=/var/lib/whatsapp-phone
+ExecStartPre=-/bin/sh -c 'command -v hcitool >/dev/null && hcitool -i hci0 cmd 0x3F 0x01C 0x01 0x02 0x00 0x01 0x01 || true'
+ExecStart=/opt/whatsapp-phone/current/.venv/bin/whatsapp-phone-wifi-watchdog
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

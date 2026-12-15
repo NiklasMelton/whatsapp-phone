@@ -1,0 +1,252 @@
+(function () {
+  const $ = (id) => document.getElementById(id);
+
+  async function api(url, opts = {}) {
+    const res = await fetch(url, {
+      headers: { "Content-Type": "application/json" },
+      ...opts,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+      document.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
+      btn.classList.add("active");
+      $("tab-" + btn.dataset.tab).classList.add("active");
+    });
+  });
+
+  // Live Status Polling
+  async function refreshStatus() {
+    try {
+      const s = await api("/api/status");
+      $("version-badge").textContent = "v" + s.version;
+
+      const wifiCard = $("card-wifi");
+      wifiCard.className = "stat-card " + (s.wifi.connected ? "ok" : "warn");
+      $("stat-wifi").textContent = s.wifi.connected
+        ? (s.wifi.ssid || "Connected")
+        : (s.wifi.ap_mode ? "Setup Hotspot" : "Offline");
+      $("stat-wifi-sub").textContent = s.wifi.ip_address || "Not connected";
+
+      const handsetCard = $("card-handset");
+      handsetCard.className = "stat-card " + (s.handset.connected ? "ok" : "bad");
+      $("stat-handset").textContent = s.handset.connected ? "Connected" : "Disconnected";
+      $("stat-handset-sub").textContent = s.handset.device_name || "Waiting for Cell2Jack";
+
+      const waCard = $("card-wa");
+      waCard.className = "stat-card " + (s.whatsapp.linked ? "ok" : "warn");
+      $("stat-wa").textContent = s.whatsapp.linked ? "Linked & Ready" : "Needs Linking";
+      $("stat-wa-sub").textContent = s.call.state === "idle"
+        ? (s.whatsapp.cdp_connected ? "Ready" : "Browser starting...")
+        : ("Call: " + s.call.state + (s.call.peer_name ? " (" + s.call.peer_name + ")" : ""));
+    } catch (_) {}
+  }
+
+  // Speed Dial
+  async function loadSpeedDial() {
+    try {
+      const { entries } = await api("/api/speed-dial");
+      const list = $("speed-dial-list");
+      list.innerHTML = "";
+      if (!entries.length) {
+        list.innerHTML = '<div class="hint">No speed dial shortcuts yet.</div>';
+        return;
+      }
+      entries.forEach((e) => {
+        const div = document.createElement("div");
+        div.className = "list-item";
+        div.innerHTML = `
+          <div>
+            <span class="sd-key-pill">${e.key}</span>
+            <strong>${e.name}</strong>
+            <div class="stat-sub">${e.phone}</div>
+          </div>
+          <button class="btn danger" data-del="${e.key}">Remove</button>
+        `;
+        list.appendChild(div);
+      });
+      list.querySelectorAll("[data-del]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          await api("/api/speed-dial/" + encodeURIComponent(btn.dataset.del), { method: "DELETE" });
+          loadSpeedDial();
+        });
+      });
+    } catch (_) {}
+  }
+
+  $("speed-dial-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("sd-msg").textContent = "Saving...";
+    try {
+      await api("/api/speed-dial", {
+        method: "POST",
+        body: JSON.stringify({
+          key: $("sd-key").value,
+          name: $("sd-name").value,
+          phone: $("sd-phone").value,
+        }),
+      });
+      $("sd-key").value = "";
+      $("sd-name").value = "";
+      $("sd-phone").value = "";
+      $("sd-msg").textContent = "Saved!";
+      loadSpeedDial();
+    } catch (err) {
+      $("sd-msg").textContent = err.message;
+    }
+  });
+
+  // WhatsApp 8-char Pairing Code
+  $("pair-code-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const box = $("pair-code-result");
+    box.classList.remove("hidden");
+    box.textContent = "Requesting code...";
+    try {
+      const res = await api("/api/whatsapp/pair-code", {
+        method: "POST",
+        body: JSON.stringify({ phone: $("pair-phone").value }),
+      });
+      box.textContent = res.code;
+    } catch (err) {
+      box.textContent = err.message;
+    }
+  });
+
+  // WhatsApp QR Code
+  $("btn-refresh-qr").addEventListener("click", () => {
+    const img = $("qr-img");
+    $("qr-msg").textContent = "Loading QR code...";
+    img.onload = () => {
+      img.classList.remove("hidden");
+      $("qr-msg").textContent = "Scan with WhatsApp -> Linked Devices -> Link a Device";
+    };
+    img.onerror = () => {
+      img.classList.add("hidden");
+      $("qr-msg").textContent = "QR code not available (WhatsApp may already be linked).";
+    };
+    img.src = "/api/whatsapp/qr.png?t=" + Date.now();
+  });
+
+  // Country code & Audio
+  $("country-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/settings/country-code", {
+        method: "POST",
+        body: JSON.stringify({ default_country_code: $("country-code").value }),
+      });
+      $("country-code").value = res.default_country_code;
+      $("audio-msg").textContent = "Default country code saved: " + res.default_country_code;
+    } catch (err) {
+      $("audio-msg").textContent = err.message;
+    }
+  });
+
+  async function saveAudio() {
+    const spk = Number($("speaker-volume").value) / 100;
+    const mic = Number($("mic-gain").value) / 100;
+    $("vol-val").textContent = $("speaker-volume").value + "%";
+    $("mic-val").textContent = $("mic-gain").value + "%";
+    try {
+      await api("/api/settings/audio", {
+        method: "POST",
+        body: JSON.stringify({ speaker_volume: spk, mic_gain: mic }),
+      });
+    } catch (_) {}
+  }
+  $("speaker-volume").addEventListener("change", saveAudio);
+  $("mic-gain").addEventListener("change", saveAudio);
+  $("speaker-volume").addEventListener("input", () => { $("vol-val").textContent = $("speaker-volume").value + "%"; });
+  $("mic-gain").addEventListener("input", () => { $("mic-val").textContent = $("mic-gain").value + "%"; });
+
+  $("btn-test-ring").addEventListener("click", async () => {
+    $("audio-msg").textContent = "Ringing handset...";
+    try {
+      const res = await api("/api/handset/test-ring", { method: "POST" });
+      $("audio-msg").textContent = res.message;
+    } catch (err) {
+      $("audio-msg").textContent = err.message;
+    }
+  });
+
+  // Wi-Fi
+  $("btn-scan-wifi").addEventListener("click", async () => {
+    $("wifi-msg").textContent = "Scanning Wi-Fi networks...";
+    try {
+      const { networks } = await api("/api/wifi/scan");
+      const sel = $("wifi-select");
+      sel.innerHTML = '<option value="">-- Choose a Wi-Fi network --</option>';
+      networks.forEach((n) => {
+        const opt = document.createElement("option");
+        opt.value = n.ssid;
+        opt.textContent = `${n.ssid} (${n.signal}% - ${n.security})`;
+        sel.appendChild(opt);
+      });
+      $("wifi-msg").textContent = `Found ${networks.length} network(s).`;
+    } catch (err) {
+      $("wifi-msg").textContent = err.message;
+    }
+  });
+
+  $("wifi-select").addEventListener("change", (e) => {
+    if (e.target.value) $("wifi-ssid").value = e.target.value;
+  });
+
+  $("wifi-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("wifi-msg").textContent = "Connecting (may take up to 30 seconds)...";
+    try {
+      const res = await api("/api/wifi/connect", {
+        method: "POST",
+        body: JSON.stringify({
+          ssid: $("wifi-ssid").value,
+          password: $("wifi-pass").value,
+        }),
+      });
+      $("wifi-msg").textContent = res.message;
+      refreshStatus();
+    } catch (err) {
+      $("wifi-msg").textContent = err.message;
+    }
+  });
+
+  // Updates
+  $("btn-check-update").addEventListener("click", async () => {
+    $("update-msg").textContent = "Checking GitHub Releases...";
+    try {
+      const res = await api("/api/updates/check", { method: "POST" });
+      if (!res.ok) {
+        $("update-msg").textContent = res.message;
+      } else if (res.update_available) {
+        $("update-msg").textContent = `New version v${res.latest_version} available (current: v${res.current_version}).`;
+        $("btn-apply-update").classList.remove("hidden");
+      } else {
+        $("update-msg").textContent = `Up to date (v${res.current_version}).`;
+        $("btn-apply-update").classList.add("hidden");
+      }
+    } catch (err) {
+      $("update-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-apply-update").addEventListener("click", async () => {
+    $("update-msg").textContent = "Scheduling update...";
+    try {
+      const res = await api("/api/updates/apply", { method: "POST" });
+      $("update-msg").textContent = res.message;
+    } catch (err) {
+      $("update-msg").textContent = err.message;
+    }
+  });
+
+  refreshStatus();
+  loadSpeedDial();
+  setInterval(refreshStatus, 3000);
+})();
