@@ -288,6 +288,15 @@ class PlaywrightWhatsAppController:
             await use_here.click()
             return
 
+        # Dismiss one-time WhatsApp Web VoIP calling NUX popup if shown
+        nux_close = await self._first_visible(
+            self.selectors.app_state.get("nux_close_button", ()), timeout_ms=200
+        )
+        if nux_close is not None:
+            logger.info("Dismissing WhatsApp Web VoIP NUX popup")
+            with contextlib.suppress(Exception):
+                await nux_close.click()
+
         if await self._first_visible(
             self.selectors.app_state.get("logged_in_markers", ()), timeout_ms=250
         ):
@@ -313,11 +322,20 @@ class PlaywrightWhatsAppController:
         url = self.selectors.send_url(e164_phone)
         async with self._nav_lock:
             try:
-                await self._page.goto(url, wait_until="domcontentloaded", timeout=20_000)
+                await self._page.goto(url, wait_until="domcontentloaded", timeout=35_000)
                 await self._install_observer(self._page)
 
-                deadline = asyncio.get_running_loop().time() + 15.0
+                deadline = asyncio.get_running_loop().time() + 30.0
                 while asyncio.get_running_loop().time() < deadline:
+                    # Dismiss first-time VoIP calling NUX overlay if present
+                    nux = await self._first_visible(
+                        self.selectors.app_state.get("nux_close_button", ()),
+                        timeout_ms=150,
+                    )
+                    if nux is not None:
+                        with contextlib.suppress(Exception):
+                            await nux.click()
+
                     invalid = await self._first_visible(
                         self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
                         timeout_ms=250,
@@ -333,7 +351,7 @@ class PlaywrightWhatsAppController:
 
                     call_btn = await self._first_visible(
                         self.selectors.chat_and_dial.get("voice_call_button", ()),
-                        timeout_ms=300,
+                        timeout_ms=400,
                     )
                     if call_btn is not None:
                         self._clear_selector_warning("voice_call_button")
@@ -349,7 +367,7 @@ class PlaywrightWhatsAppController:
                             else CallAttemptResult.RINGING
                         )
 
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(0.3)
 
                 self._record_selector_warning("voice_call_button")
                 return CallAttemptResult.FAILED

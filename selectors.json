@@ -28,6 +28,10 @@
       "button:has-text('Use Here')",
       "div[role='button']:has-text('Use Here')"
     ],
+    "nux_close_button": [
+      "button[data-testid='voip-calling-nux-close']",
+      "button[aria-label='Close'][data-testid*='nux']"
+    ],
     "loading_markers": [
       "progress",
       "[data-testid='startup']"
@@ -61,6 +65,7 @@
       "#main header span[dir='auto']"
     ],
     "voice_call_button": [
+      "#main header button[aria-label='Voice call']",
       "#main header button[aria-label*='Voice call']",
       "#main header div[role='button'][aria-label*='Voice call']",
       "#main header span[data-icon='call']",
