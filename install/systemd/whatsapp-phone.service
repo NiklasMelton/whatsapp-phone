@@ -1,6 +1,7 @@
 [Unit]
 Description=WhatsApp Phone Core Daemon (HFP AG + WhatsApp CDP + Local Web UI)
-After=systemd-logind.service bluetooth.service network.target whatsapp-phone-browser.service
+After=whatsapp-phone-audio.service bluetooth.service network.target whatsapp-phone-browser.service
+Requires=whatsapp-phone-audio.service
 Wants=bluetooth.service whatsapp-phone-browser.service
 
 [Service]
@@ -11,8 +12,9 @@ SupplementaryGroups=bluetooth audio
 WorkingDirectory=/opt/whatsapp-phone/current
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-Environment=XDG_RUNTIME_DIR=/run/user/%U
-Environment=PULSE_SERVER=unix:/run/user/%U/pulse/native
+Environment=XDG_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PIPEWIRE_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native
 Environment=WHATSAPP_PHONE_STATE_DIR=/var/lib/whatsapp-phone
 Environment=WHATSAPP_PHONE_RELEASE_DIR=/opt/whatsapp-phone/current
 ExecStartPre=-/bin/sh -c 'pactl set-default-sink whatsapp_handset_sink; pactl set-default-source whatsapp_handset_source'

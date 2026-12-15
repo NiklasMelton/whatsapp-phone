@@ -218,10 +218,18 @@ class CallOrchestrator:
 
         async with self._lock:
             # Guard against user hanging up while WhatsApp Web was navigating
-            if my_gen != self._generation or self._state != CallState.OUTGOING_DIALING:
+            if my_gen != self._generation:
                 logger.info("Call generation %d superseded during dial; aborting", my_gen)
                 if result in {CallAttemptResult.RINGING, CallAttemptResult.CONNECTED}:
                     await self.whatsapp.end_call()
+                return
+
+            # MutationObserver may already have advanced state to IN_CALL while
+            # place_voice_call() was returning after clicking Voice call.
+            if self._state == CallState.IN_CALL:
+                return
+
+            if self._state != CallState.OUTGOING_DIALING:
                 return
 
             if result == CallAttemptResult.RINGING:

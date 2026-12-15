@@ -176,14 +176,15 @@ class PlaywrightWhatsAppController:
             try:
                 if not self._cdp_connected or self._page is None:
                     await self._connect_cdp()
-                if self._page is not None:
+                if self._page is not None and not self._nav_lock.locked():
                     await self._check_health_and_state()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._last_error = str(exc)
                 logger.warning("WhatsApp CDP watchdog error: %s", exc)
-                await self._disconnect_cdp()
+                if not self._nav_lock.locked():
+                    await self._disconnect_cdp()
             await asyncio.sleep(self.health_interval_sec)
 
     async def _connect_cdp(self) -> None:

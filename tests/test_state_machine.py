@@ -156,6 +156,28 @@ def test_hangup_during_in_flight_dial_prevents_ghost_call(tmp_path: Path) -> Non
     asyncio.run(_run())
 
 
+def test_observer_connected_before_dial_returns_does_not_abort_call(tmp_path: Path) -> None:
+    """Regression: MutationObserver firing active during place_voice_call must NOT hang up."""
+
+    async def _run() -> None:
+        orch, hfp, wa, _, _, _ = _make_harness(tmp_path)
+        wa.dial_delay_sec = 0.05
+
+        dial_task = asyncio.create_task(hfp.inject_at("ATD1;\r"))
+        await asyncio.sleep(0.01)
+        assert orch.state == CallState.OUTGOING_DIALING
+
+        # Observer fires call-active before place_voice_call returns RINGING
+        await wa.simulate_remote_answer()
+        await dial_task
+
+        assert orch.state == CallState.IN_CALL
+        assert wa.ended_count == 0
+        assert hfp.sco_active is True
+
+    asyncio.run(_run())
+
+
 def test_offline_prompts_for_unlinked_offline_and_not_on_whatsapp(tmp_path: Path) -> None:
     async def _run() -> None:
         # 1. Number not on WhatsApp

@@ -1,0 +1,21 @@
+[Unit]
+Description=WhatsApp Phone Dedicated PipeWire Audio Stack
+After=dbus.service
+
+[Service]
+Type=simple
+User=whatsapp-phone
+Group=whatsapp-phone
+SupplementaryGroups=audio
+RuntimeDirectory=whatsapp-phone-audio
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+Environment=XDG_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PIPEWIRE_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native
+ExecStart=/opt/whatsapp-phone/current/scripts/run_audio_stack.sh
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

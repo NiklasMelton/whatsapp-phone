@@ -136,6 +136,7 @@ fi
 
 # 10. Install and enable systemd services, timer, and manual update path trigger
 for unit in \
+  whatsapp-phone-audio.service \
   whatsapp-phone-xvfb.service \
   whatsapp-phone-browser.service \
   whatsapp-phone.service \
@@ -152,22 +153,15 @@ systemctl restart systemd-journald bluetooth || true
 systemctl enable --now avahi-daemon || true
 systemctl restart avahi-daemon || true
 
-# Start the dedicated user's systemd + PipeWire session immediately (no reboot required)
-APP_UID="$(id -u "${APP_USER}")"
-loginctl enable-linger "${APP_USER}" || true
-systemctl start "user@${APP_UID}.service" || true
-sleep 1
-systemctl --user --machine="${APP_USER}@.host" \
-  enable --now pipewire.socket pipewire-pulse.socket pipewire.service pipewire-pulse.service wireplumber.service || true
-
 systemctl enable --now \
+  whatsapp-phone-audio.service \
   whatsapp-phone-xvfb.service \
   whatsapp-phone-browser.service \
   whatsapp-phone.service \
   whatsapp-phone-wifi-watchdog.service \
   whatsapp-phone-updater.timer \
   whatsapp-phone-update-trigger.path
-systemctl restart whatsapp-phone-browser.service whatsapp-phone.service || true
+systemctl restart whatsapp-phone-audio.service whatsapp-phone-browser.service whatsapp-phone.service || true
 
 echo ""
 echo "=== whatsapp-phone v${VERSION} installed successfully! ==="

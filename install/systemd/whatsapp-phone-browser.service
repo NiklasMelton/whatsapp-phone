@@ -1,15 +1,16 @@
 [Unit]
 Description=WhatsApp Phone Headless Chromium (WhatsApp Web WebRTC)
-After=systemd-logind.service whatsapp-phone-xvfb.service network-online.target
-Requires=whatsapp-phone-xvfb.service
+After=whatsapp-phone-audio.service whatsapp-phone-xvfb.service network-online.target
+Requires=whatsapp-phone-audio.service whatsapp-phone-xvfb.service
 
 [Service]
 Type=simple
 User=whatsapp-phone
 Group=whatsapp-phone
 Environment=DISPLAY=:99
-Environment=XDG_RUNTIME_DIR=/run/user/%U
-Environment=PULSE_SERVER=unix:/run/user/%U/pulse/native
+Environment=XDG_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PIPEWIRE_RUNTIME_DIR=/run/whatsapp-phone-audio
+Environment=PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native
 EnvironmentFile=-/etc/whatsapp-phone/chromium-extra-flags.env
 ExecStartPre=/bin/mkdir -p /var/lib/whatsapp-phone/chrome-profile /tmp/whatsapp-phone-chrome-cache
 ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
