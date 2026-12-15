@@ -31,6 +31,7 @@ from whatsapp_phone.hfp.interface import (
 logger = logging.getLogger(__name__)
 
 HFP_AG_UUID = "0000111f-0000-1000-8000-00805f9b34fb"
+HFP_HF_UUID = "0000111e-0000-1000-8000-00805f9b34fb"
 PROFILE_OBJECT_PATH = "/com/whatsappphone/hfp_ag"
 AGENT_OBJECT_PATH = "/com/whatsappphone/bt_agent"
 BLUEZ_BUS_NAME = "org.bluez"
@@ -128,10 +129,13 @@ class BlueZHFPGateway:
 
         profile_mgr = obj.get_interface("org.bluez.ProfileManager1")
 
+        # NOTE: Do NOT set "Role": "server" on HFP AG (0x111F); omitting Role lets
+        # BlueZ match local 0x111F <-> remote 0x111E for BOTH incoming connections
+        # and outbound Device1.Connect() / ConnectProfile(0x111E).
         options = {
             "Name": Variant("s", "WhatsApp Phone HFP Audio Gateway"),
-            "Role": Variant("s", "server"),
             "Version": Variant("q", 0x0107),
+            "Features": Variant("q", 0x002F),
             "AutoConnect": Variant("b", True),
             "RequireAuthentication": Variant("b", False),
             "RequireAuthorization": Variant("b", False),
@@ -299,12 +303,17 @@ class BlueZHFPGateway:
             dev_obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, path, dev_intro)
             dev_iface = dev_obj.get_interface("org.bluez.Device1")
             try:
-                await dev_iface.call_connect()
+                await dev_iface.call_connect_profile(HFP_HF_UUID)
                 self._device_name = name
                 self._device_address = addr
                 return
             except Exception as exc:
-                logger.debug("Reconnect attempt to %s failed: %s", addr, exc)
+                logger.debug("ConnectProfile(HFP) to %s failed: %s", addr, exc)
+                with contextlib.suppress(Exception):
+                    await dev_iface.call_connect()
+                    self._device_name = name
+                    self._device_address = addr
+                    return
 
     # --- HFPBackend telephony actions ---
 
@@ -536,8 +545,11 @@ class BlueZHFPGateway:
                 await asyncio.wait_for(dev.call_pair(), timeout=25.0)
 
             await props.call_set("org.bluez.Device1", "Trusted", Variant("b", True))
-            logger.info("Connecting to Bluetooth device %s (%s)", dev_name, target_addr)
-            await asyncio.wait_for(dev.call_connect(), timeout=15.0)
+            logger.info("Connecting HFP profile to %s (%s)", dev_name, target_addr)
+            try:
+                await asyncio.wait_for(dev.call_connect_profile(HFP_HF_UUID), timeout=15.0)
+            except Exception:
+                await asyncio.wait_for(dev.call_connect(), timeout=15.0)
             self._device_name = dev_name
             self._device_address = target_addr
             return True, f"Paired and connected to {dev_name} ({target_addr})."
