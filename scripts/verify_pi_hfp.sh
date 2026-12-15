@@ -4,7 +4,7 @@ set -euo pipefail
 
 echo "=== 1. PipeWire virtual handset nodes ==="
 sudo -u whatsapp-phone XDG_RUNTIME_DIR=/run/whatsapp-phone-audio PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native pactl list short sinks | grep whatsapp_handset || echo "MISSING whatsapp_handset_sink"
-sudo -u whatsapp-phone XDG_RUNTIME_DIR=/run/whatsapp-phone-audio PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native pactl list short sources | grep whatsapp_handset || echo "MISSING whatsapp_handset_source"
+sudo -u whatsapp-phone XDG_RUNTIME_DIR=/run/whatsapp-phone-audio PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native pactl list short sources | grep whatsapp_handset_mic || echo "MISSING whatsapp_handset_mic"
 
 echo "=== 2. Bluetooth paired Cell2Jack devices ==="
 bluetoothctl devices Paired | grep -i Cell2Jack || echo "No paired Cell2Jack found"

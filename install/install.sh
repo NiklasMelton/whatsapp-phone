@@ -161,7 +161,11 @@ systemctl enable --now \
   whatsapp-phone-wifi-watchdog.service \
   whatsapp-phone-updater.timer \
   whatsapp-phone-update-trigger.path
-systemctl restart whatsapp-phone-audio.service whatsapp-phone-browser.service whatsapp-phone.service || true
+systemctl restart \
+  whatsapp-phone-audio.service \
+  whatsapp-phone-browser.service \
+  whatsapp-phone.service \
+  whatsapp-phone-wifi-watchdog.service || true
 
 echo ""
 echo "=== whatsapp-phone v${VERSION} installed successfully! ==="

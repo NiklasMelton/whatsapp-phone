@@ -657,7 +657,7 @@ class BlueZHFPGateway:
             "--sink-monitor",
             f"{self.audio_config.virtual_sink}.monitor",
             "--source",
-            self.audio_config.virtual_source,
+            self.audio_config.virtual_mic_sink,
         ]
         proc = await asyncio.create_subprocess_exec(
             *cmd,

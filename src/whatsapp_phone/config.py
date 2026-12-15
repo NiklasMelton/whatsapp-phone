@@ -71,7 +71,8 @@ class AudioConfig:
     mic_gain: float = 0.85  # 0.0 .. 1.5
     sco_codec: str = "auto"  # "auto" | "msbc" | "cvsd"
     virtual_sink: str = "whatsapp_handset_sink"
-    virtual_source: str = "whatsapp_handset_source"
+    virtual_source: str = "whatsapp_handset_mic"
+    virtual_mic_sink: str = "whatsapp_mic_sink"
 
 
 @dataclass(slots=True)
@@ -135,7 +136,8 @@ class AppConfig:
                 mic_gain=_clamp(float(audio_raw.get("mic_gain", 0.85)), 0.0, 1.5),
                 sco_codec=_validate_codec(str(audio_raw.get("sco_codec", "auto"))),
                 virtual_sink=str(audio_raw.get("virtual_sink", "whatsapp_handset_sink")),
-                virtual_source=str(audio_raw.get("virtual_source", "whatsapp_handset_source")),
+                virtual_source=str(audio_raw.get("virtual_source", "whatsapp_handset_mic")),
+                virtual_mic_sink=str(audio_raw.get("virtual_mic_sink", "whatsapp_mic_sink")),
             ),
             bluetooth=BluetoothConfig(
                 device_name_prefix=str(bt_raw.get("device_name_prefix", "Cell2Jack")),

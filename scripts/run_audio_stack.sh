@@ -35,9 +35,15 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 
+# Expose whatsapp_mic_sink.monitor as a true non-monitor Audio/Source so Chromium WebRTC sees it
+pactl load-module module-remap-source \
+  master=whatsapp_mic_sink.monitor \
+  source_name=whatsapp_handset_mic \
+  source_properties='device.description="WhatsApp_Handset_Microphone"' || true
+
 # Pin Chromium WebRTC and prompt playback to the permanent virtual handset nodes
 pactl set-default-sink whatsapp_handset_sink || true
-pactl set-default-source whatsapp_handset_source || true
+pactl set-default-source whatsapp_handset_mic || true
 
 # Exit if any core daemon exits so systemd restarts the audio stack cleanly
 wait -n "${PW_PID}" "${WP_PID}" "${PULSE_PID}"

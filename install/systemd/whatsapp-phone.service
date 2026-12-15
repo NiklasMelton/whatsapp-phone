@@ -17,7 +17,7 @@ Environment=PIPEWIRE_RUNTIME_DIR=/run/whatsapp-phone-audio
 Environment=PULSE_SERVER=unix:/run/whatsapp-phone-audio/pulse/native
 Environment=WHATSAPP_PHONE_STATE_DIR=/var/lib/whatsapp-phone
 Environment=WHATSAPP_PHONE_RELEASE_DIR=/opt/whatsapp-phone/current
-ExecStartPre=-/bin/sh -c 'pactl set-default-sink whatsapp_handset_sink; pactl set-default-source whatsapp_handset_source'
+ExecStartPre=-/bin/sh -c 'pactl set-default-sink whatsapp_handset_sink; pactl set-default-source whatsapp_handset_mic'
 ExecStart=/opt/whatsapp-phone/current/.venv/bin/whatsapp-phone
 Restart=always
 RestartSec=3
