@@ -62,7 +62,9 @@ class InfraApplyResult:
     message: str = ""
 
 
-def write_chromium_flags_env(flags: tuple[str, ...], env_path: Path = DEFAULT_CHROMIUM_ENV_PATH) -> bool:
+def write_chromium_flags_env(
+    flags: tuple[str, ...], env_path: Path = DEFAULT_CHROMIUM_ENV_PATH
+) -> bool:
     """Write CHROMIUM_EXTRA_FLAGS env file if changed; returns True if content changed."""
     quoted = " ".join(shlex.quote(f) for f in flags)
     content = f'CHROMIUM_EXTRA_FLAGS="{quoted}"\n'

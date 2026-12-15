@@ -183,7 +183,11 @@ class NetworkManagerWiFi:
     async def start_ap_mode_privileged(self) -> WiFiStatus:
         """Root-only: bring up WhatsAppPhone-Setup AP (192.168.4.1) + captive portal dnsmasq."""
         await self.stop_ap_mode_privileged()
-        logger.warning("Starting Wi-Fi setup hotspot '%s' (%s)", self.wifi_config.ap_ssid, self.wifi_config.ap_ip)
+        logger.warning(
+            "Starting Wi-Fi setup hotspot '%s' (%s)",
+            self.wifi_config.ap_ssid,
+            self.wifi_config.ap_ip,
+        )
 
         await _run_cmd("nmcli", "con", "delete", self.AP_CONNECTION_NAME)
         await _run_cmd(
@@ -260,11 +264,24 @@ class NetworkManagerWiFi:
         # Remove stale profile with same SSID to prevent duplicate secrets conflicts
         await _run_cmd("nmcli", "con", "delete", clean_ssid)
 
-        cmd = ["nmcli", "--wait", str(self.wifi_config.switch_connect_timeout_sec), "dev", "wifi", "connect", clean_ssid, "ifname", self.interface, "name", clean_ssid]
+        cmd = [
+            "nmcli",
+            "--wait",
+            str(self.wifi_config.switch_connect_timeout_sec),
+            "dev",
+            "wifi",
+            "connect",
+            clean_ssid,
+            "ifname",
+            self.interface,
+            "name",
+            clean_ssid,
+        ]
         if password:
             cmd.extend(["password", password])
 
-        rc, _, err = await _run_cmd(*cmd, timeout_sec=self.wifi_config.switch_connect_timeout_sec + 5)
+        timeout = self.wifi_config.switch_connect_timeout_sec + 5
+        rc, _, err = await _run_cmd(*cmd, timeout_sec=timeout)
         if rc == 0:
             # Confirm an IPv4 address is assigned
             deadline = time.monotonic() + 10.0
@@ -318,7 +335,12 @@ class NetworkManagerWiFi:
             "--pid-file=",
         ]
         if self.dnsmasq_conf.is_file():
-            cmd = ["dnsmasq", "--no-daemon", "--keep-in-foreground", f"--conf-file={self.dnsmasq_conf}"]
+            cmd = [
+                "dnsmasq",
+                "--no-daemon",
+                "--keep-in-foreground",
+                f"--conf-file={self.dnsmasq_conf}",
+            ]
 
         self._dnsmasq_proc = await asyncio.create_subprocess_exec(
             *cmd,

@@ -7,6 +7,7 @@ can be shipped via tiny GitHub Releases without changing call logic.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 import re
@@ -55,7 +56,8 @@ _OBSERVER_JS = r"""
     const incoming = queryFirst(selectors.incoming_call_banner);
     if (incoming) {
       const nameEl = queryFirst(selectors.incoming_caller_name);
-      const caller = (nameEl && nameEl.textContent ? nameEl.textContent.trim() : '') || 'WhatsApp Caller';
+      const rawName = nameEl && nameEl.textContent ? nameEl.textContent.trim() : '';
+      const caller = rawName || 'WhatsApp Caller';
       if (lastIncomingKey !== caller) {
         lastIncomingKey = caller;
         if (typeof window.__wpCallEvent === 'function') {
@@ -225,16 +227,12 @@ class PlaywrightWhatsAppController:
         self._cdp_connected = False
         self._page = None
         if self._browser is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await self._browser.close()
-            except Exception:
-                pass
             self._browser = None
         if self._playwright is not None:
-            try:
+            with contextlib.suppress(Exception):
                 await self._playwright.stop()
-            except Exception:
-                pass
             self._playwright = None
 
     async def _bind_dom_observer(self, page: Any) -> None:
@@ -249,17 +247,15 @@ class PlaywrightWhatsAppController:
                 reason = str(payload.get("reason") or "ended")
                 await self._emit(WhatsAppCallEndedEvent(reason=reason))
 
-        try:
+        # Already exposed on persistent page across reconnects
+        with contextlib.suppress(Exception):
             await page.expose_binding("__wpCallEvent", _on_dom_event)
-        except Exception:
-            # Already exposed on persistent page across reconnects
-            pass
 
         page.on("framenavigated", lambda _frame: asyncio.create_task(self._install_observer(page)))
         await self._install_observer(page)
 
     async def _install_observer(self, page: Any) -> None:
-        try:
+        with contextlib.suppress(Exception):
             await page.evaluate(
                 _OBSERVER_JS,
                 {
@@ -274,8 +270,6 @@ class PlaywrightWhatsAppController:
                     ),
                 },
             )
-        except Exception:
-            pass
 
     async def _check_health_and_state(self) -> None:
         assert self._page is not None

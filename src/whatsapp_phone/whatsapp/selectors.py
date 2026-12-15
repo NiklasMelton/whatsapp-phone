@@ -56,7 +56,9 @@ def parse_selectors_dict(raw: dict[str, Any], *, source: str = "bundled") -> Sel
         parsed: dict[str, tuple[str, ...]] = {}
         for key, value in section.items():
             if not isinstance(value, list) or not all(isinstance(s, str) for s in value):
-                raise ValueError(f"selectors.json '{name}.{key}' must be a list of selector strings")
+                raise ValueError(
+                    f"selectors.json '{name}.{key}' must be a list of selector strings"
+                )
             parsed[key] = tuple(value)
         return parsed
 

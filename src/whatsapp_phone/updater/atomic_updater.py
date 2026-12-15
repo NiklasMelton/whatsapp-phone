@@ -40,7 +40,8 @@ InfraApplier = Callable[[Path, bool], Awaitable[InfraApplyResult]]
 
 @dataclass(frozen=True, slots=True)
 class UpdateOutcome:
-    status: str  # "up_to_date" | "deferred_busy" | "skipped_blocklisted" | "updated" | "rolled_back" | "failed"
+    # status: up_to_date | deferred_busy | skipped_blocklisted | updated | rolled_back | failed
+    status: str
     from_version: str | None
     to_version: str | None
     message: str
@@ -227,7 +228,11 @@ class AtomicUpdater:
 
                 # Flatten single top-level directory if tarball wrapped files in one folder
                 children = list(target_dir.iterdir())
-                if len(children) == 1 and children[0].is_dir() and (children[0] / "VERSION").is_file():
+                if (
+                    len(children) == 1
+                    and children[0].is_dir()
+                    and (children[0] / "VERSION").is_file()
+                ):
                     nested = children[0]
                     for item in list(nested.iterdir()):
                         shutil.move(str(item), str(target_dir / item.name))
@@ -302,7 +307,10 @@ class AtomicUpdater:
             status="rolled_back",
             from_version=current_ver,
             to_version=release.version,
-            message=f"v{release.version} failed health checks; rolled back to v{current_ver} and blocklisted.",
+            message=(
+                f"v{release.version} failed health checks; "
+                f"rolled back to v{current_ver} and blocklisted."
+            ),
         )
         self._record_state(outcome)
         return outcome

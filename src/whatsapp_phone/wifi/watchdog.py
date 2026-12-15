@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import signal
@@ -31,10 +32,8 @@ async def run_watchdog(*, state_dir: Path | None = None) -> None:
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGINT, signal.SIGTERM):
-        try:
+        with contextlib.suppress(NotImplementedError):
             loop.add_signal_handler(sig, stop_event.set)
-        except NotImplementedError:
-            pass
 
     # 1. Boot grace window: wait up to boot_connect_timeout_sec for saved Wi-Fi
     deadline = time.monotonic() + config.wifi.boot_connect_timeout_sec

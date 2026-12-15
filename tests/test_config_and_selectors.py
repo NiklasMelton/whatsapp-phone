@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from whatsapp_phone import get_version
-from whatsapp_phone.config import AppConfig, ConfigStore, DEFAULT_GITHUB_REPO
+from whatsapp_phone.config import DEFAULT_GITHUB_REPO, AppConfig, ConfigStore
 from whatsapp_phone.whatsapp.selectors import load_selectors
 
 

@@ -7,7 +7,6 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
-
 from whatsapp_phone.whatsapp.selectors import SelectorBundle
 
 

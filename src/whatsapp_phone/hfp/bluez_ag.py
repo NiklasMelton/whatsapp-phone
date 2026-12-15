@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import os
 import shutil
@@ -195,15 +196,11 @@ class BlueZHFPGateway:
 
     def _close_rfcomm(self) -> None:
         if self._loop is not None and self._rfcomm_fd is not None:
-            try:
+            with contextlib.suppress(Exception):
                 self._loop.remove_reader(self._rfcomm_fd)
-            except Exception:
-                pass
         if self._rfcomm_sock is not None:
-            try:
+            with contextlib.suppress(OSError):
                 self._rfcomm_sock.close()
-            except OSError:
-                pass
         self._rfcomm_sock = None
         self._rfcomm_fd = None
         self._session = None

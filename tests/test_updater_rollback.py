@@ -26,7 +26,7 @@ def _build_release_tarball(dest_dir: Path, version: str) -> tuple[Path, str]:
     """Create a realistic versioned release tarball and return (path, sha256)."""
     tar_path = dest_dir / f"whatsapp-phone-{version}.tar.gz"
     with tarfile.open(tar_path, "w:gz") as tf:
-        v_bytes = f"{version}\n".encode("utf-8")
+        v_bytes = f"{version}\n".encode()
         info = tarfile.TarInfo(name=f"whatsapp-phone-{version}/VERSION")
         info.size = len(v_bytes)
         tf.addfile(info, io.BytesIO(v_bytes))
@@ -34,7 +34,9 @@ def _build_release_tarball(dest_dir: Path, version: str) -> tuple[Path, str]:
 
 
 class _FakeReleaseClient:
-    def __init__(self, release: ReleaseInfo | None, tarball_path: Path, checksums_text: str) -> None:
+    def __init__(
+        self, release: ReleaseInfo | None, tarball_path: Path, checksums_text: str
+    ) -> None:
         self.release = release
         self.tarball_path = tarball_path
         self.checksums_text = checksums_text
@@ -81,7 +83,12 @@ def test_updater_defers_when_call_is_active(tmp_path: Path) -> None:
         client = _FakeReleaseClient(rel, tar_path, f"{sha}  {tar_path.name}\n")
 
         async def _busy_health() -> dict[str, Any]:
-            return {"ok": True, "version": "0.1.0", "call_state": "in_call", "busy_for_update": True}
+            return {
+                "ok": True,
+                "version": "0.1.0",
+                "call_state": "in_call",
+                "busy_for_update": True,
+            }
 
         async def _noop_restart() -> bool:
             return True
@@ -121,7 +128,13 @@ def test_updater_rejects_bad_sha256_before_switch(tmp_path: Path) -> None:
         client = _FakeReleaseClient(rel, tar_path, f"{bad_sha}  {tar_path.name}\n")
 
         async def _idle_health() -> dict[str, Any]:
-            return {"ok": True, "version": "0.1.0", "call_state": "idle", "busy_for_update": False, "cdp_connected": True}
+            return {
+                "ok": True,
+                "version": "0.1.0",
+                "call_state": "idle",
+                "busy_for_update": False,
+                "cdp_connected": True,
+            }
 
         async def _restart() -> bool:
             raise AssertionError("Service must never be restarted on SHA mismatch")
@@ -197,7 +210,7 @@ def test_updater_success_and_automatic_rollback_with_blocklist(tmp_path: Path) -
         assert updater.current_version() == "0.2.0"
         assert restarts == ["0.2.0"]
 
-        # 2. Broken release 0.3.0 -> fails health check -> auto-rolls back to 0.2.0 & blocklists 0.3.0
+        # 2. Broken release 0.3.0 fails health check -> rollback to 0.2.0 & blocklist 0.3.0
         tar_030, sha_030 = _build_release_tarball(tmp_path, "0.3.0")
         rel_030 = ReleaseInfo(
             version="0.3.0",

@@ -130,9 +130,8 @@ class SpeedDialStore:
         return sorted(entries, key=lambda e: (len(e.key), e.key))
 
     def save_entries(self, entries: list[SpeedDialEntry]) -> None:
-        payload: dict[str, Any] = {
-            "entries": [asdict(entry) for entry in sorted(entries, key=lambda e: (len(e.key), e.key))]
-        }
+        ordered = sorted(entries, key=lambda e: (len(e.key), e.key))
+        payload: dict[str, Any] = {"entries": [asdict(entry) for entry in ordered]}
         atomic_write_json(self.path, payload)
 
     def upsert(

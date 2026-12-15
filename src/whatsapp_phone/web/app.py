@@ -463,7 +463,10 @@ def create_app(services: AppServices) -> Any:
         return JSONResponse(
             content={
                 "ok": True,
-                "message": "Update scheduled. The phone will update automatically if a newer version is ready.",
+                "message": (
+                    "Update scheduled. The phone will update automatically "
+                    "if a newer version is ready."
+                ),
             }
         )
 

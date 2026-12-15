@@ -15,8 +15,6 @@ from whatsapp_phone.whatsapp.interface import (
     WhatsAppLinkStateChangedEvent,
     WhatsAppStatus,
 )
-
-
 from whatsapp_phone.whatsapp.selectors import SelectorBundle, load_selectors
 
 
