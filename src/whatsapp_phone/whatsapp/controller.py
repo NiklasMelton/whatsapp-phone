@@ -339,6 +339,7 @@ class PlaywrightWhatsAppController:
             self.selectors.app_state.get("logged_in_markers", ()), timeout_ms=250
         ):
             self._loading_since_ts = None
+            await self._dismiss_blocking_overlays()
             await self._set_link_state(WhatsAppLinkState.LINKED)
             return
 
@@ -415,67 +416,87 @@ class PlaywrightWhatsAppController:
     async def _current_chat_header_title(self) -> str:
         if self._page is None:
             return ""
-        for sel in self.selectors.chat_and_dial.get("chat_header_title", ()):
-            try:
-                loc = self._page.locator(sel).first
-                if await loc.is_visible(timeout=150):
-                    title_attr = await loc.get_attribute("title")
-                    text = (title_attr or (await loc.inner_text()) or "").strip()
-                    if text:
-                        return text
-            except Exception:
-                continue
-        return ""
+        sels = list(self.selectors.chat_and_dial.get("chat_header_title", ()))
+        if not sels:
+            return ""
+        try:
+            title: str = await self._page.evaluate(
+                """(selectors) => {
+                    for (const sel of selectors) {
+                        const el = document.querySelector(sel);
+                        if (!el) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width === 0 || r.height === 0) continue;
+                        const txt = (el.getAttribute("title") || el.innerText || "").trim();
+                        if (txt) return txt;
+                    }
+                    return "";
+                }""",
+                sels,
+            )
+            return title
+        except Exception:
+            return ""
 
     async def _dismiss_nux_if_present(self) -> None:
-        nux = await self._first_visible(
-            self.selectors.app_state.get("nux_close_button", ()),
-            timeout_ms=150,
-        )
-        if nux is not None:
-            with contextlib.suppress(Exception):
-                await nux.click(timeout=1000)
+        await self._dismiss_blocking_overlays()
 
     async def _dismiss_blocking_overlays(self) -> None:
-        """Clear non-call WhatsApp modal overlays (e.g. NUX / promo dialogs) before clicking."""
+        """Fast (~3ms when clear) dismissal of non-call WhatsApp modal overlays & NUX popups."""
         if self._page is None:
             return
-        await self._dismiss_nux_if_present()
-
-        overlay = self._page.locator("[data-wds-dialog-overlay='true']").first
+        nux_sels = list(self.selectors.app_state.get("nux_close_button", ()))
+        call_guard_sels = list(
+            self.selectors.call_controls.get("accept_call_button", ())
+        ) + list(self.selectors.call_controls.get("active_call_markers", ()))
         try:
-            if not await overlay.is_visible(timeout=150):
-                return
+            action: str = await self._page.evaluate(
+                """({nuxSels, callGuardSels}) => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    for (const sel of nuxSels) {
+                        const el = document.querySelector(sel);
+                        if (isVis(el)) {
+                            el.click();
+                            return "nux_clicked";
+                        }
+                    }
+                    const overlay = document.querySelector("[data-wds-dialog-overlay='true']");
+                    if (!isVis(overlay)) return "none";
+                    for (const sel of callGuardSels) {
+                        if (isVis(document.querySelector(sel))) return "call_active";
+                    }
+                    const btns = [...overlay.querySelectorAll("button")];
+                    const match = btns.find(b =>
+                        isVis(b) && /^(close|continue|ok|not now|cancel)$/i.test(
+                            (b.getAttribute("aria-label") || b.innerText || "").trim()
+                        )
+                    ) || btns.find(b =>
+                        b.getAttribute("tabindex") === "-1" &&
+                        b.getAttribute("aria-hidden") === "true"
+                    );
+                    if (match) {
+                        match.click();
+                        return "overlay_clicked";
+                    }
+                    return "overlay_escape";
+                }""",
+                {"nuxSels": nux_sels, "callGuardSels": call_guard_sels},
+            )
         except Exception:
             return
 
-        # Never dismiss an incoming/active call UI overlay
-        if await self._first_visible(
-            self.selectors.call_controls.get("accept_call_button", ()), timeout_ms=150
-        ) or await self._first_visible(
-            self.selectors.call_controls.get("active_call_markers", ()), timeout_ms=150
-        ):
-            return
-
-        logger.info("Dismissing blocking WhatsApp dialog overlay before dialing")
-        dismiss_sels = (
-            "[data-wds-dialog-overlay='true'] button[aria-label='Close']",
-            "[data-wds-dialog-overlay='true'] button:has-text('Continue')",
-            "[data-wds-dialog-overlay='true'] button:has-text('OK')",
-            "[data-wds-dialog-overlay='true'] button:has-text('Not now')",
-            "[data-wds-dialog-overlay='true'] button:has-text('Cancel')",
-            "[data-wds-dialog-overlay='true'] button[tabindex='-1'][aria-hidden='true']",
-        )
-        btn = await self._first_visible(dismiss_sels, timeout_ms=400)
-        if btn is not None:
+        if action in {"nux_clicked", "overlay_clicked"}:
+            logger.info("Dismissed blocking WhatsApp overlay (%s)", action)
+            await asyncio.sleep(0.1)
+        elif action == "overlay_escape":
+            logger.info("Dismissing blocking WhatsApp overlay via Escape")
             with contextlib.suppress(Exception):
-                await btn.click(force=True, timeout=1000)
-                await asyncio.sleep(0.15)
-                return
-
-        with contextlib.suppress(Exception):
-            await self._page.keyboard.press("Escape")
-            await asyncio.sleep(0.15)
+                await self._page.keyboard.press("Escape")
+                await asyncio.sleep(0.1)
 
     async def _try_click_already_open_chat(self, e164_phone: str) -> bool:
         if (
@@ -487,10 +508,9 @@ class PlaywrightWhatsAppController:
         current_title = await self._current_chat_header_title()
         if not current_title or current_title != self._active_chat_title:
             return False
-        await self._dismiss_nux_if_present()
         call_btn = await self._first_visible(
             self.selectors.chat_and_dial.get("voice_call_button", ()),
-            timeout_ms=300,
+            timeout_ms=250,
         )
         if call_btn is None:
             return False
@@ -503,7 +523,7 @@ class PlaywrightWhatsAppController:
             return
         with contextlib.suppress(Exception):
             await self._page.keyboard.press("Escape")
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.1)
             await self._page.keyboard.press("Escape")
 
     async def _try_fast_new_chat_dial(self, e164_phone: str) -> bool:
@@ -511,35 +531,50 @@ class PlaywrightWhatsAppController:
         if self._page is None:
             return False
 
-        search_sels = self.selectors.chat_and_dial.get("new_chat_search_input", ())
-        new_chat_sels = self.selectors.chat_and_dial.get("new_chat_button", ())
+        search_sels = list(self.selectors.chat_and_dial.get("new_chat_search_input", ()))
+        new_chat_sels = list(self.selectors.chat_and_dial.get("new_chat_button", ()))
+        header_sels = list(self.selectors.chat_and_dial.get("chat_header_title", ()))
+        call_sels = list(self.selectors.chat_and_dial.get("voice_call_button", ()))
         if not search_sels or not new_chat_sels:
             return False
 
         prev_title = await self._current_chat_header_title()
 
-        search_input = await self._first_visible(search_sels, timeout_ms=200)
-        if search_input is None:
-            new_chat_btn = await self._first_visible(new_chat_sels, timeout_ms=800)
+        # Instant DOM check whether New chat search box is already open
+        search_sel_open: str | None = await self._page.evaluate(
+            """(selectors) => {
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (!el) continue;
+                    const r = el.getBoundingClientRect();
+                    if (r.width > 0 && r.height > 0) return sel;
+                }
+                return null;
+            }""",
+            search_sels,
+        )
+        if search_sel_open is not None:
+            search_input = self._page.locator(search_sel_open).first
+        else:
+            new_chat_btn = await self._first_visible(tuple(new_chat_sels), timeout_ms=600)
             if new_chat_btn is None:
                 return False
             await new_chat_btn.click(timeout=2000)
-            search_input = await self._first_visible(search_sels, timeout_ms=2000)
+            search_input = await self._first_visible(tuple(search_sels), timeout_ms=1500)
             if search_input is None:
                 await self._close_new_chat_drawer()
                 return False
 
         await search_input.fill(e164_phone)
         # Allow React search filter to flush before inspecting results
-        await asyncio.sleep(0.25)
+        await asyncio.sleep(0.15)
 
         static_actions = {"new group", "new contact", "new community", "new call", "new broadcast"}
         selected_title = ""
         matched_row = None
-        deadline = asyncio.get_running_loop().time() + 2.2
+        deadline = asyncio.get_running_loop().time() + 2.0
 
         while asyncio.get_running_loop().time() < deadline:
-            # Verify the unfiltered "New group" row is gone before accepting a match
             try:
                 probe: dict[str, Any] = await self._page.evaluate(
                     """() => {
@@ -569,16 +604,15 @@ class PlaywrightWhatsAppController:
                 and first_line
                 and first_line.lower() not in static_actions
             ):
-                row = await self._first_visible(
-                    self.selectors.chat_and_dial.get("new_chat_first_result", ()),
-                    timeout_ms=300,
+                first_sels = self.selectors.chat_and_dial.get(
+                    "new_chat_first_result",
+                    ("div[role='listitem'][data-testid='list-item-0']",),
                 )
-                if row is not None:
-                    matched_row = row
-                    selected_title = first_line
-                    break
+                matched_row = self._page.locator(first_sels[0]).first
+                selected_title = first_line
+                break
 
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
 
         if matched_row is None:
             logger.info(
@@ -590,30 +624,48 @@ class PlaywrightWhatsAppController:
 
         await matched_row.click(timeout=2000)
 
-        # Wait for the target chat header to actually swap in (avoid clicking Voice call
-        # on the previously-open chat before React finishes rendering the new chat).
+        # Single fast JS poll waiting for drawer close + header swap + Voice call button
+        target_digits = _digits_only(e164_phone)
         swap_deadline = asyncio.get_running_loop().time() + 2.5
         while asyncio.get_running_loop().time() < swap_deadline:
-            drawer_still_open = await self._first_visible(search_sels, timeout_ms=100)
-            cur_title = await self._current_chat_header_title()
+            state: dict[str, Any] = await self._page.evaluate(
+                """({searchSels, headerSels, callSels}) => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    const drawerOpen = searchSels.some(s => isVis(document.querySelector(s)));
+                    let title = "";
+                    for (const s of headerSels) {
+                        const el = document.querySelector(s);
+                        if (isVis(el)) {
+                            const t = (el.getAttribute("title") || el.innerText || "").trim();
+                            if (t) { title = t; break; }
+                        }
+                    }
+                    let callSel = null;
+                    for (const s of callSels) {
+                        if (isVis(document.querySelector(s))) { callSel = s; break; }
+                    }
+                    return {drawerOpen, title, callSel};
+                }""",
+                {"searchSels": search_sels, "headerSels": header_sels, "callSels": call_sels},
+            )
+            cur_title = str(state.get("title", ""))
+            call_sel = state.get("callSel")
             title_matches = bool(cur_title) and (
                 cur_title == selected_title
                 or (cur_title != prev_title)
-                or _digits_only(cur_title) == _digits_only(e164_phone)
+                or _digits_only(cur_title) == target_digits
             )
-            if drawer_still_open is None and title_matches:
-                await self._dismiss_blocking_overlays()
-                call_btn = await self._first_visible(
-                    self.selectors.chat_and_dial.get("voice_call_button", ()),
-                    timeout_ms=400,
-                )
-                if call_btn is not None:
-                    self._clear_selector_warning("voice_call_button")
-                    await call_btn.click(timeout=3000)
-                    self._active_chat_phone = e164_phone
-                    self._active_chat_title = cur_title
-                    return True
-            await asyncio.sleep(0.1)
+            if not state.get("drawerOpen") and title_matches and call_sel:
+                self._clear_selector_warning("voice_call_button")
+                await self._page.locator(str(call_sel)).first.click(timeout=2500)
+                self._active_chat_phone = e164_phone
+                self._active_chat_title = cur_title
+                return True
+            await asyncio.sleep(0.05)
 
         await self._close_new_chat_drawer()
         return False
