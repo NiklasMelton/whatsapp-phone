@@ -22,7 +22,9 @@ def build_bluez_interfaces(gateway: Any) -> tuple[Any, Any]:
 
         @method()
         def Release(self):  # type: ignore[no-untyped-def]
-            logger.warning("BlueZ released HFP AG profile")
+            logger.warning("BlueZ released HFP AG profile; will auto-re-register")
+            if hasattr(gateway, "_on_profile_released"):
+                gateway._on_profile_released()
 
         @method()
         def NewConnection(  # type: ignore[no-untyped-def]

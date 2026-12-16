@@ -1,7 +1,7 @@
 [Unit]
 Description=WhatsApp Phone Wi-Fi Boot Watchdog & Captive Portal AP
-After=NetworkManager.service
-Wants=NetworkManager.service
+After=NetworkManager.service bluetooth.service
+Wants=NetworkManager.service bluetooth.service
 
 [Service]
 Type=simple

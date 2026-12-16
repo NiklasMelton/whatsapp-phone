@@ -150,6 +150,12 @@ done
 systemctl daemon-reload
 systemctl reload dbus || true
 systemctl restart systemd-journald bluetooth || true
+rfkill unblock bluetooth || true
+sleep 1
+bluetoothctl power on || true
+if command -v hcitool >/dev/null 2>&1; then
+  hcitool -i hci0 cmd 0x3F 0x01C 0x01 0x02 0x00 0x01 0x01 >/dev/null 2>&1 || true
+fi
 systemctl enable --now avahi-daemon || true
 systemctl restart avahi-daemon || true
 

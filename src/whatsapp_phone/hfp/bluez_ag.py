@@ -72,6 +72,7 @@ class BlueZHFPGateway:
         self._reconnect_task: asyncio.Task[None] | None = None
         self._scan_lock = asyncio.Lock()
         self._running = False
+        self._profile_registered = False
         self._loop: asyncio.AbstractEventLoop | None = None
 
     @staticmethod
@@ -105,7 +106,7 @@ class BlueZHFPGateway:
         )
 
     async def start(self) -> None:
-        from dbus_fast import BusType, Variant
+        from dbus_fast import BusType
         from dbus_fast.aio import MessageBus
 
         from whatsapp_phone.hfp.dbus_interfaces import build_bluez_interfaces
@@ -120,6 +121,16 @@ class BlueZHFPGateway:
         self._bus.export(PROFILE_OBJECT_PATH, profile_iface)
         self._bus.export(AGENT_OBJECT_PATH, agent_iface)
 
+        await self._register_bluez_profile_and_agent()
+        await self._ensure_adapter_powered()
+
+        self._reconnect_task = asyncio.create_task(self._auto_reconnect_loop())
+
+    async def _register_bluez_profile_and_agent(self) -> None:
+        from dbus_fast import Variant
+
+        if self._bus is None:
+            return
         introspection = await self._bus.introspect(BLUEZ_BUS_NAME, "/org/bluez")
         obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/org/bluez", introspection)
 
@@ -142,10 +153,42 @@ class BlueZHFPGateway:
             "RequireAuthentication": Variant("b", True),
             "RequireAuthorization": Variant("b", False),
         }
-        await profile_mgr.call_register_profile(PROFILE_OBJECT_PATH, HFP_AG_UUID, options)
+        try:
+            await profile_mgr.call_register_profile(PROFILE_OBJECT_PATH, HFP_AG_UUID, options)
+        except Exception as exc:
+            if "AlreadyExists" not in str(exc):
+                raise
+        self._profile_registered = True
         logger.info("Registered BlueZ HFP AG Profile1 (%s)", HFP_AG_UUID)
 
-        self._reconnect_task = asyncio.create_task(self._auto_reconnect_loop())
+    def _on_profile_released(self) -> None:
+        self._profile_registered = False
+        self._close_rfcomm()
+        if self._loop is not None:
+            self._loop.create_task(self.stop_ringing())
+            self._loop.create_task(self.close_sco())
+
+    async def _ensure_adapter_powered(self) -> bool:
+        from dbus_fast import Variant
+
+        if self._bus is None:
+            return False
+        adapter_path = await self._get_adapter_path()
+        if not adapter_path:
+            return False
+        try:
+            intro = await self._bus.introspect(BLUEZ_BUS_NAME, adapter_path)
+            adapter_obj = self._bus.get_proxy_object(BLUEZ_BUS_NAME, adapter_path, intro)
+            props = adapter_obj.get_interface("org.freedesktop.DBus.Properties")
+            powered_val = await props.call_get("org.bluez.Adapter1", "Powered")
+            if not bool(powered_val.value):
+                logger.info("Bluetooth adapter %s is off; powering it on", adapter_path)
+                await props.call_set("org.bluez.Adapter1", "Powered", Variant("b", True))
+                await asyncio.sleep(0.5)
+            return True
+        except Exception as exc:
+            logger.warning("Could not power on Bluetooth adapter %s: %s", adapter_path, exc)
+            return False
 
     async def stop(self) -> None:
         self._running = False
@@ -266,8 +309,11 @@ class BlueZHFPGateway:
         """Periodically discovers paired Cell2Jack devices and reconnects if disconnected."""
         while self._running:
             try:
-                if self._rfcomm_sock is None and self._bus is not None:
-                    await self._try_connect_cell2jack()
+                if self._bus is not None:
+                    if not self._profile_registered:
+                        await self._register_bluez_profile_and_agent()
+                    if self._rfcomm_sock is None:
+                        await self._try_connect_cell2jack()
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -276,6 +322,8 @@ class BlueZHFPGateway:
 
     async def _try_connect_cell2jack(self) -> None:
         if self._bus is None:
+            return
+        if not await self._ensure_adapter_powered():
             return
         intro = await self._bus.introspect(BLUEZ_BUS_NAME, "/")
         root = self._bus.get_proxy_object(BLUEZ_BUS_NAME, "/", intro)
