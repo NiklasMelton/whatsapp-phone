@@ -1,6 +1,6 @@
 CC ?= gcc
 CFLAGS ?= -O2 -Wall -Wextra -std=c11 -pthread
-LDFLAGS ?= -pthread -lbluetooth -lpulse-simple -lpulse -lsbc
+LDFLAGS ?= -pthread -lbluetooth -lpulse -lsbc
 
 TARGET := wp-sco-bridge
 

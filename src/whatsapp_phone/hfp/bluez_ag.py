@@ -65,6 +65,7 @@ class BlueZHFPGateway:
         self._device_name: str | None = None
 
         self._sco_proc: asyncio.subprocess.Process | None = None
+        self._sco_stderr_task: asyncio.Task[None] | None = None
         self._sco_lock = asyncio.Lock()
         self._codec_confirmed_event = asyncio.Event()
 
@@ -448,7 +449,9 @@ class BlueZHFPGateway:
     async def close_sco(self) -> None:
         async with self._sco_lock:
             proc = self._sco_proc
+            stderr_task = self._sco_stderr_task
             self._sco_proc = None
+            self._sco_stderr_task = None
             if proc is not None and proc.returncode is None:
                 proc.terminate()
                 try:
@@ -456,6 +459,9 @@ class BlueZHFPGateway:
                 except TimeoutError:
                     proc.kill()
                     await proc.wait()
+            if stderr_task is not None:
+                stderr_task.cancel()
+                await asyncio.gather(stderr_task, return_exceptions=True)
 
     async def test_ring(self, duration_sec: float = 4.0) -> None:
         await self.notify_incoming_ring("+3530000000", "WhatsApp Phone Test")
@@ -728,6 +734,8 @@ class BlueZHFPGateway:
         if line.startswith(b"READY"):
             self._sco_proc = proc
             logger.info("SCO bridge active: %s", line.decode("ascii", errors="ignore").strip())
+            if proc.stderr is not None:
+                self._sco_stderr_task = asyncio.create_task(self._drain_sco_stderr(proc.stderr))
             return True
 
         stderr_out = b""
@@ -740,6 +748,25 @@ class BlueZHFPGateway:
             stderr_out.decode("utf-8", errors="ignore").strip(),
         )
         return False
+
+    async def _drain_sco_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Continuously drain wp-sco-bridge stderr into daemon logs so the pipe never blocks."""
+        try:
+            while True:
+                raw = await stream.readline()
+                if not raw:
+                    break
+                msg = raw.decode("utf-8", errors="ignore").strip()
+                if not msg:
+                    continue
+                if msg.startswith("ERROR"):
+                    logger.warning("wp-sco-bridge: %s", msg)
+                else:
+                    logger.info("wp-sco-bridge: %s", msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.debug("wp-sco-bridge stderr reader ended", exc_info=True)
 
 
 def _bdaddr_from_bluez_path(path: str) -> str:

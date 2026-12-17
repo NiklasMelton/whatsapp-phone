@@ -18,6 +18,7 @@ from whatsapp_phone.updater.infra_manager import (
     InfraApplyResult,
     InfraManifest,
     apply_infra_manifest,
+    sync_pipewire_configs,
     write_chromium_flags_env,
 )
 from whatsapp_phone.web.app import AppServices
@@ -158,3 +159,15 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
     assert restored.source == "bundled"
     assert wa.selectors.source == "bundled"
     assert not (tmp_path / OVERRIDE_FILENAME).exists()
+
+
+def test_sync_pipewire_configs_copies_low_latency_audio_and_pulse_files(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    audio_dest = tmp_path / "pipewire.conf.d" / "51-whatsapp-phone-audio.conf"
+    pulse_dest = tmp_path / "pipewire-pulse.conf.d" / "51-whatsapp-phone-pulse.conf"
+
+    assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is True
+    assert "default.clock.quantum" in audio_dest.read_text(encoding="utf-8")
+    assert "pulse.default.tlength" in pulse_dest.read_text(encoding="utf-8")
+    # Second sync with identical contents reports no change
+    assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is False

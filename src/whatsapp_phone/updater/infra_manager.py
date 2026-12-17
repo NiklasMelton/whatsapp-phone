@@ -22,6 +22,10 @@ logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
 DEFAULT_DBUS_POLICY_PATH = Path("/etc/dbus-1/system.d/whatsapp-phone.conf")
+DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path("/etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf")
+DEFAULT_PIPEWIRE_PULSE_CONF_PATH = Path(
+    "/etc/pipewire/pipewire-pulse.conf.d/51-whatsapp-phone-pulse.conf"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,21 +82,39 @@ def write_chromium_flags_env(
     return True
 
 
+def _sync_file_if_changed(src: Path, dest: Path) -> bool:
+    """Atomically copy a config file if source exists and content differs."""
+    if not src.is_file():
+        return False
+    new_content = src.read_text(encoding="utf-8")
+    if dest.is_file() and dest.read_text(encoding="utf-8") == new_content:
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dest.with_suffix(dest.suffix + ".tmp")
+    tmp.write_text(new_content, encoding="utf-8")
+    os.replace(tmp, dest)
+    return True
+
+
 def sync_dbus_policy(
     release_dir: Path, policy_dest: Path = DEFAULT_DBUS_POLICY_PATH
 ) -> bool:
     """Sync updated BlueZ D-Bus policy from release if changed; returns True if updated."""
     src = release_dir / "install" / "config" / "dbus" / "whatsapp-phone.conf"
-    if not src.is_file():
-        return False
-    new_content = src.read_text(encoding="utf-8")
-    if policy_dest.is_file() and policy_dest.read_text(encoding="utf-8") == new_content:
-        return False
-    policy_dest.parent.mkdir(parents=True, exist_ok=True)
-    tmp = policy_dest.with_suffix(".conf.tmp")
-    tmp.write_text(new_content, encoding="utf-8")
-    os.replace(tmp, policy_dest)
-    return True
+    return _sync_file_if_changed(src, policy_dest)
+
+
+def sync_pipewire_configs(
+    release_dir: Path,
+    audio_dest: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
+    pulse_dest: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
+) -> bool:
+    """Sync PipeWire and pipewire-pulse low-latency configs from release if changed."""
+    audio_src = release_dir / "install" / "config" / "pipewire" / "51-whatsapp-phone-audio.conf"
+    pulse_src = release_dir / "install" / "config" / "pipewire" / "51-whatsapp-phone-pulse.conf"
+    audio_changed = _sync_file_if_changed(audio_src, audio_dest)
+    pulse_changed = _sync_file_if_changed(pulse_src, pulse_dest)
+    return audio_changed or pulse_changed
 
 
 async def apply_infra_manifest(
@@ -101,6 +123,8 @@ async def apply_infra_manifest(
     allow_apt_upgrades: bool = True,
     chromium_env_path: Path = DEFAULT_CHROMIUM_ENV_PATH,
     dbus_policy_path: Path = DEFAULT_DBUS_POLICY_PATH,
+    pipewire_audio_conf_path: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
+    pipewire_pulse_conf_path: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
 ) -> InfraApplyResult:
     """Apply infra.json packages, pins, D-Bus policy, and Chromium flags on Debian/Pi OS."""
     manifest_path = release_dir / "infra.json"
@@ -118,6 +142,7 @@ async def apply_infra_manifest(
     except OSError as exc:
         logger.warning("Could not write %s: %s", chromium_env_path, exc)
 
+    audio_restart_needed = False
     if os.geteuid() == 0:
         try:
             if sync_dbus_policy(release_dir, dbus_policy_path) and shutil.which("systemctl"):
@@ -132,10 +157,37 @@ async def apply_infra_manifest(
         except OSError as exc:
             logger.warning("Could not sync D-Bus policy %s: %s", dbus_policy_path, exc)
 
+        try:
+            audio_restart_needed = sync_pipewire_configs(
+                release_dir,
+                audio_dest=pipewire_audio_conf_path,
+                pulse_dest=pipewire_pulse_conf_path,
+            )
+            if audio_restart_needed and shutil.which("systemctl"):
+                proc = await asyncio.create_subprocess_exec(
+                    "systemctl",
+                    "restart",
+                    "whatsapp-phone-audio.service",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+        except OSError as exc:
+            logger.warning("Could not sync PipeWire configs: %s", exc)
+
     if not allow_apt_upgrades or not shutil.which("apt-get") or os.geteuid() != 0:
+        if (flags_changed or audio_restart_needed) and os.geteuid() == 0 and shutil.which("systemctl"):
+            proc = await asyncio.create_subprocess_exec(
+                "systemctl",
+                "restart",
+                "whatsapp-phone-browser.service",
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.wait()
         return InfraApplyResult(
             ok=True,
-            browser_restart_needed=flags_changed,
+            browser_restart_needed=flags_changed or audio_restart_needed,
             message="Applied Chromium flags (apt upgrades skipped on this host).",
         )
 
@@ -200,7 +252,7 @@ async def apply_infra_manifest(
         logger.exception("Failed applying infra.json via apt-get")
         return InfraApplyResult(ok=False, message=f"apt-get infra update failed: {exc}")
 
-    if result.browser_restart_needed and shutil.which("systemctl"):
+    if (result.browser_restart_needed or audio_restart_needed) and shutil.which("systemctl"):
         proc = await asyncio.create_subprocess_exec(
             "systemctl",
             "restart",

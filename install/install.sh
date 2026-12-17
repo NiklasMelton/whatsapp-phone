@@ -87,6 +87,8 @@ mv -Tf "${INSTALL_ROOT}/.current.next" "${INSTALL_ROOT}/current"
 # 6. Install PipeWire, WirePlumber, D-Bus, dnsmasq, Avahi, Journald, and Watchdog configs
 install -Dm644 "${REPO_ROOT}/install/config/pipewire/51-whatsapp-phone-audio.conf" \
   /etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf
+install -Dm644 "${REPO_ROOT}/install/config/pipewire/51-whatsapp-phone-pulse.conf" \
+  /etc/pipewire/pipewire-pulse.conf.d/51-whatsapp-phone-pulse.conf
 
 WP_VER="$(wireplumber --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+' | head -n1 || echo '0.5')"
 if [[ "${WP_VER}" == 0.4* ]]; then
