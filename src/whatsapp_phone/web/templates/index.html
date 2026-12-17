@@ -163,9 +163,9 @@
           <div class="adv-grid">
             <label>SCO Audio Codec
               <select id="adv-codec">
-                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband - Recommended for Pi 4)</option>
-                <option value="auto" {{ "selected" if status.settings.sco_codec == "auto" else "" }}>Auto (mSBC with CVSD fallback)</option>
-                <option value="msbc" {{ "selected" if status.settings.sco_codec == "msbc" else "" }}>mSBC (16 kHz Wideband)</option>
+                <option value="auto" {{ "selected" if status.settings.sco_codec == "auto" else "" }}>Auto (mSBC 16 kHz Wideband with CVSD fallback - Recommended)</option>
+                <option value="msbc" {{ "selected" if status.settings.sco_codec == "msbc" else "" }}>mSBC (16 kHz Wideband only)</option>
+                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband)</option>
               </select>
             </label>
             <label>Cell2Jack Name Prefix

@@ -99,6 +99,7 @@ _OBSERVER_JS = r"""
     childList: true,
     subtree: true,
     attributes: true,
+    attributeFilter: ['aria-label', 'data-testid', 'hidden', 'style', 'class'],
   });
   inspect();
 }
@@ -316,36 +317,71 @@ class PlaywrightWhatsAppController:
 
         await self._install_observer(self._page)
 
-        # Auto-recover from "WhatsApp is open in another window -> Use Here"
-        use_here = await self._first_visible(
-            self.selectors.app_state.get("use_here_button", ()), timeout_ms=250
+        # Single fast JS probe (~3ms) to check logged-in state without burning
+        # ~1s of Playwright locator timeouts on Chromium's main thread every 5s.
+        probe: dict[str, bool] = await asyncio.wait_for(
+            self._page.evaluate(
+                """({loggedIn, nux, qr}) => {
+                    const anyVis = (sels) => {
+                        for (const s of sels || []) {
+                            try {
+                                const el = document.querySelector(s);
+                                if (el && (el.offsetParent !== null || el.getClientRects().length > 0)) {
+                                    return true;
+                                }
+                            } catch (_) {}
+                        }
+                        return false;
+                    };
+                    const hasUseHere = [...document.querySelectorAll("button, div[role='button']")]
+                        .some(el => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 && /use here/i.test(el.innerText || "");
+                        });
+                    return {
+                        useHere: hasUseHere,
+                        nux: anyVis(nux),
+                        loggedIn: anyVis(loggedIn),
+                        qr: anyVis(qr),
+                    };
+                }""",
+                {
+                    "loggedIn": list(self.selectors.app_state.get("logged_in_markers", ())),
+                    "nux": list(self.selectors.app_state.get("nux_close_button", ())),
+                    "qr": list(self.selectors.app_state.get("qr_canvas", ())),
+                },
+            ),
+            timeout=4.0,
         )
-        if use_here is not None:
-            logger.warning("Detected WhatsApp Web 'Use Here' conflict; auto-claiming session")
-            await self._set_link_state(WhatsAppLinkState.CONFLICT_USE_HERE)
-            await use_here.click()
-            return
+
+        # Auto-recover from "WhatsApp is open in another window -> Use Here"
+        if probe.get("useHere"):
+            use_here = await self._first_visible(
+                self.selectors.app_state.get("use_here_button", ()), timeout_ms=250
+            )
+            if use_here is not None:
+                logger.warning("Detected WhatsApp Web 'Use Here' conflict; auto-claiming session")
+                await self._set_link_state(WhatsAppLinkState.CONFLICT_USE_HERE)
+                await use_here.click()
+                return
 
         # Dismiss one-time WhatsApp Web VoIP calling NUX popup if shown
-        nux_close = await self._first_visible(
-            self.selectors.app_state.get("nux_close_button", ()), timeout_ms=200
-        )
-        if nux_close is not None:
-            logger.info("Dismissing WhatsApp Web VoIP NUX popup")
-            with contextlib.suppress(Exception):
-                await nux_close.click()
+        if probe.get("nux"):
+            nux_close = await self._first_visible(
+                self.selectors.app_state.get("nux_close_button", ()), timeout_ms=200
+            )
+            if nux_close is not None:
+                logger.info("Dismissing WhatsApp Web VoIP NUX popup")
+                with contextlib.suppress(Exception):
+                    await nux_close.click()
 
-        if await self._first_visible(
-            self.selectors.app_state.get("logged_in_markers", ()), timeout_ms=250
-        ):
+        if probe.get("loggedIn"):
             self._loading_since_ts = None
             await self._dismiss_blocking_overlays()
             await self._set_link_state(WhatsAppLinkState.LINKED)
             return
 
-        if await self._first_visible(
-            self.selectors.app_state.get("qr_canvas", ()), timeout_ms=250
-        ) or await self._first_visible(
+        if probe.get("qr") or await self._first_visible(
             self.selectors.linking_phone_number.get("link_with_phone_button", ()), timeout_ms=250
         ):
             self._loading_since_ts = None

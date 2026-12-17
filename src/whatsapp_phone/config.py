@@ -69,7 +69,7 @@ def resolve_state_dir(override: Path | str | None = None) -> Path:
 class AudioConfig:
     speaker_volume: float = 0.85  # 0.0 .. 1.5
     mic_gain: float = 0.85  # 0.0 .. 1.5
-    sco_codec: str = "cvsd"  # "cvsd" (recommended on Pi 4) | "auto" | "msbc"
+    sco_codec: str = "auto"  # "auto" (mSBC wideband w/ CVSD fallback) | "msbc" | "cvsd"
     virtual_sink: str = "whatsapp_handset_sink"
     virtual_source: str = "whatsapp_handset_mic"
     virtual_mic_sink: str = "whatsapp_mic_sink"
@@ -134,7 +134,7 @@ class AppConfig:
             audio=AudioConfig(
                 speaker_volume=_clamp(float(audio_raw.get("speaker_volume", 0.85)), 0.0, 1.5),
                 mic_gain=_clamp(float(audio_raw.get("mic_gain", 0.85)), 0.0, 1.5),
-                sco_codec=_validate_codec(str(audio_raw.get("sco_codec", "cvsd"))),
+                sco_codec=_validate_codec(str(audio_raw.get("sco_codec", "auto"))),
                 virtual_sink=str(audio_raw.get("virtual_sink", "whatsapp_handset_sink")),
                 virtual_source=_migrate_virtual_source(
                     str(audio_raw.get("virtual_source", "whatsapp_handset_mic"))
@@ -207,7 +207,7 @@ def _validate_codec(codec: str) -> str:
     normalized = codec.strip().lower()
     if normalized in {"auto", "msbc", "cvsd"}:
         return normalized
-    return "cvsd"
+    return "auto"
 
 
 def _migrate_virtual_source(name: str) -> str:

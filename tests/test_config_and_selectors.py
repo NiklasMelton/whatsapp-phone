@@ -17,6 +17,7 @@ def test_default_config_targets_ireland_and_owner_repo(tmp_path: Path) -> None:
     assert cfg.default_country_code == "+353"
     assert cfg.timezone == "Europe/Dublin"
     assert cfg.updater.github_repo == DEFAULT_GITHUB_REPO == "Niklasmelton/whatsapp-phone"
+    assert cfg.audio.sco_codec == "auto"
     assert cfg.bluetooth.device_name_prefix == "Cell2Jack"
     assert cfg.wifi.ap_ssid == "WhatsAppPhone-Setup"
     assert cfg.wifi.ap_ip == "192.168.4.1"

@@ -408,20 +408,25 @@ class BlueZHFPGateway:
     async def notify_incoming_ring(self, number: str, caller_name: str) -> None:
         await self.stop_ringing()
         if self._session:
+            # Coalesce +CIEV (callsetup=1) + initial RING + +CLIP into a single
+            # RFCOMM burst so Cell2Jack wakes from Bluetooth Sniff mode once and
+            # starts ringing immediately without an extra round-trip.
             frames = self._session.set_call_indicators(
                 callsetup=CallSetupState.INCOMING,
                 active_call=ActiveCallSnapshot(direction=1, status=4, number=number),
                 update_active_call=True,
             )
+            frames.extend(self._session.format_ring(number=number, caller_name=caller_name))
             self._send_frames(frames)
+            logger.info("Sent initial HFP RING burst to Cell2Jack (%s)", caller_name or number)
 
         async def _ring_loop() -> None:
             while True:
+                await asyncio.sleep(self.bt_config.ring_cadence_sec)
                 if self._session:
                     self._send_frames(
                         self._session.format_ring(number=number, caller_name=caller_name)
                     )
-                await asyncio.sleep(self.bt_config.ring_cadence_sec)
 
         self._ring_task = asyncio.create_task(_ring_loop())
 
