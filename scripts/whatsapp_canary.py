@@ -36,7 +36,15 @@ async def _wait_any(
             try:
                 locator = page.locator(sel).first  # type: ignore[attr-defined]
                 if await locator.is_visible():
-                    return sel
+                    box = await locator.bounding_box()
+                    if (
+                        box is not None
+                        and box["width"] > 0
+                        and box["height"] > 0
+                        and box["x"] + box["width"] > 0
+                        and box["y"] + box["height"] > 0
+                    ):
+                        return sel
             except Exception:
                 continue
         remaining = deadline - loop.time()
@@ -53,7 +61,24 @@ async def _log_page_diagnostics(page: object, prefix: str) -> None:
             "() => (document.body && document.body.innerText || '')"
             ".replace(/\\s+/g, ' ').slice(0, 300)"
         )
+        buttons = await page.evaluate(  # type: ignore[attr-defined]
+            """() => [...document.querySelectorAll("button, [role='button'], a")]
+                .map(el => {
+                    const r = el.getBoundingClientRect();
+                    return {
+                        tag: el.tagName.toLowerCase(),
+                        role: el.getAttribute("role"),
+                        testid: el.getAttribute("data-testid"),
+                        text: (el.innerText || "").replace(/\\s+/g, " ").trim().slice(0, 80),
+                        rect: [Math.round(r.x), Math.round(r.y),
+                               Math.round(r.width), Math.round(r.height)],
+                    };
+                })
+                .filter(item => item.text)
+                .slice(0, 20)"""
+        )
         print(f"{prefix} page url={url!r} title={title!r} text={snippet!r}", file=sys.stderr)
+        print(f"{prefix} interactive={buttons!r}", file=sys.stderr)
     except Exception as exc:
         print(f"{prefix} diagnostics unavailable: {exc}", file=sys.stderr)
 
@@ -90,20 +115,25 @@ async def run_unauthenticated_canary(bundle: SelectorBundle) -> int:
         if not link_btn_hit:
             failures.append("linking_phone_number.link_with_phone_button")
         else:
-            await page.locator(link_btn_hit).first.click()
-            phone_hit = await _wait_any(
-                page, bundle.linking_phone_number["phone_input"], timeout_ms=10_000
-            )
-            print(f"[canary] phone_input: {'OK -> ' + phone_hit if phone_hit else 'MISSING'}")
-            if not phone_hit:
-                failures.append("linking_phone_number.phone_input")
+            try:
+                await page.locator(link_btn_hit).first.click(timeout=10_000)
+            except Exception as exc:
+                print(f"[canary] link_with_phone_button click failed: {exc}", file=sys.stderr)
+                failures.append("linking_phone_number.link_with_phone_button(click)")
+            else:
+                phone_hit = await _wait_any(
+                    page, bundle.linking_phone_number["phone_input"], timeout_ms=10_000
+                )
+                print(f"[canary] phone_input: {'OK -> ' + phone_hit if phone_hit else 'MISSING'}")
+                if not phone_hit:
+                    failures.append("linking_phone_number.phone_input")
 
-            next_hit = await _wait_any(
-                page, bundle.linking_phone_number["next_button"], timeout_ms=5_000
-            )
-            print(f"[canary] next_button: {'OK -> ' + next_hit if next_hit else 'MISSING'}")
-            if not next_hit:
-                failures.append("linking_phone_number.next_button")
+                next_hit = await _wait_any(
+                    page, bundle.linking_phone_number["next_button"], timeout_ms=5_000
+                )
+                print(f"[canary] next_button: {'OK -> ' + next_hit if next_hit else 'MISSING'}")
+                if not next_hit:
+                    failures.append("linking_phone_number.next_button")
 
         if failures:
             await _log_page_diagnostics(page, "[canary]")

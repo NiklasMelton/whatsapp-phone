@@ -39,13 +39,16 @@
   },
   "linking_phone_number": {
     "link_with_phone_button": [
+      "button:has-text('Log in with phone number')",
+      "div[role='button']:not([data-testid='link_device_qr_phone_number_shortcut_link']):has-text('Log in with phone number')",
+      "span[role='button']:has-text('Log in with phone number')",
       "span[role='button']:has-text('Link with phone number')",
       "button:has-text('Link with phone number')",
-      "div[role='button']:has-text('Link with phone number')"
+      "div[role='button']:not([data-testid='link_device_qr_phone_number_shortcut_link']):has-text('Link with phone number')"
     ],
     "phone_input": [
-      "input[aria-label*='phone number']",
-      "input[type='text'][aria-label*='Phone']",
+      "input[aria-label*='phone number' i]",
+      "input[type='text'][aria-label*='Phone' i]",
       "input[type='tel']"
     ],
     "next_button": [
