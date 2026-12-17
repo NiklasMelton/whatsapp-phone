@@ -25,9 +25,10 @@ ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   --disable-background-timer-throttling \
   --disable-backgrounding-occluded-windows \
   --disable-renderer-backgrounding \
+  --disable-ipc-flooding-protection \
   --use-fake-ui-for-media-stream \
   --autoplay-policy=no-user-gesture-required \
-  --disable-features=WebRtcPipeWireCamera,WebRtcPipeWireCapturer \
+  --disable-features=WebRtcPipeWireCamera,WebRtcPipeWireCapturer,IntensiveWakeUpThrottling,CalculateNativeWinOcclusion \
   --remote-debugging-address=127.0.0.1 \
   --remote-debugging-port=9222 \
   --user-data-dir=/var/lib/whatsapp-phone/chrome-profile \

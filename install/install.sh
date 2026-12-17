@@ -114,6 +114,11 @@ install -Dm644 "${REPO_ROOT}/install/config/journald/whatsapp-phone.conf" \
   /etc/systemd/journald.conf.d/whatsapp-phone.conf
 install -Dm644 "${REPO_ROOT}/install/config/systemd/watchdog.conf" \
   /etc/systemd/system.conf.d/whatsapp-phone-watchdog.conf
+install -Dm644 "${REPO_ROOT}/install/config/networkmanager/50-whatsapp-phone-wifi-powersave.conf" \
+  /etc/NetworkManager/conf.d/50-whatsapp-phone-wifi-powersave.conf
+if command -v iw >/dev/null 2>&1; then
+  iw dev wlan0 set power_save off 2>/dev/null || true
+fi
 
 # 7. Configure zram compressed RAM swap only when OS hasn't already configured zram
 if swapon --show 2>/dev/null | grep -qi zram; then
