@@ -60,15 +60,16 @@
 
 /* Bounded latency targets (milliseconds) */
 #define PA_CAPTURE_FRAG_MS 10
-#define PA_CAPTURE_MAX_MS 40
-#define PA_PLAYBACK_TLENGTH_MS 20
+#define PA_CAPTURE_MAX_MS 60
+#define PA_PLAYBACK_PREBUF_MS 20
+#define PA_PLAYBACK_TLENGTH_MS 35
 #define PA_PLAYBACK_MINREQ_MS 10
-#define PA_PLAYBACK_MAX_MS 60
+#define PA_PLAYBACK_MAX_MS 80
 
-#define DL_PRIME_MS 15
-#define DL_TARGET_MS 20
-#define DL_MAX_MS 45
-#define DL_CAP_MS 80
+#define DL_PRIME_MS 25
+#define DL_TARGET_MS 25
+#define DL_MAX_MS 55
+#define DL_CAP_MS 100
 
 /* Max buffer size: 80 ms @ 16 kHz S16LE mono = 2560 bytes (round up to 4096) */
 #define DL_RB_STORAGE 4096
@@ -257,7 +258,9 @@ typedef struct {
     dl_ringbuf_t dl_rb;
     bool ml_started;
     bool pa_failed;
+    uint64_t ul_written_bytes;
     uint64_t ul_dropped_bytes;
+    int32_t rx_peak;
 } pa_bridge_t;
 
 static const uint8_t MSBC_H2_SEQ[4] = {0x08, 0x38, 0xC8, 0xF8};
@@ -427,7 +430,7 @@ static int pa_bridge_init(
     pa_buffer_attr play_ba = {
         .maxlength = (uint32_t)ms_to_bytes(rate, PA_PLAYBACK_MAX_MS),
         .tlength = (uint32_t)ms_to_bytes(rate, PA_PLAYBACK_TLENGTH_MS),
-        .prebuf = 0, /* Start immediately; never re-stall after micro-underrun */
+        .prebuf = (uint32_t)ms_to_bytes(rate, PA_PLAYBACK_PREBUF_MS),
         .minreq = (uint32_t)ms_to_bytes(rate, PA_PLAYBACK_MINREQ_MS),
         .fragsize = (uint32_t)-1,
     };
@@ -456,9 +459,10 @@ static int pa_bridge_init(
     const pa_buffer_attr *eff_play = pa_stream_get_buffer_attr(pb->pa_playback);
     if (eff_cap && eff_play) {
         fprintf(stderr,
-                "INFO PA streams ready rate=%u cap(frag=%u,max=%u) play(tlen=%u,minreq=%u,max=%u)\n",
+                "INFO PA streams ready rate=%u cap(frag=%u,max=%u) "
+                "play(tlen=%u,prebuf=%u,minreq=%u,max=%u)\n",
                 rate, eff_cap->fragsize, eff_cap->maxlength,
-                eff_play->tlength, eff_play->minreq, eff_play->maxlength);
+                eff_play->tlength, eff_play->prebuf, eff_play->minreq, eff_play->maxlength);
         fflush(stderr);
     }
 
@@ -470,6 +474,15 @@ static void pa_bridge_write_uplink(pa_bridge_t *pb, const uint8_t *pcm, size_t l
     if (len == 0 || !pb->pa_playback) {
         return;
     }
+    /* Track peak S16LE sample amplitude for diagnostics */
+    for (size_t i = 0; i + 1 < len; i += 2) {
+        int16_t s = (int16_t)((uint16_t)pcm[i] | ((uint16_t)pcm[i + 1] << 8));
+        int32_t a = (s < 0) ? -(int32_t)s : (int32_t)s;
+        if (a > pb->rx_peak) {
+            pb->rx_peak = a;
+        }
+    }
+
     pa_threaded_mainloop_lock(pb->ml);
     if (pa_stream_get_state(pb->pa_playback) != PA_STREAM_READY) {
         pa_threaded_mainloop_unlock(pb->ml);
@@ -502,22 +515,28 @@ static void pa_bridge_write_uplink(pa_bridge_t *pb, const uint8_t *pcm, size_t l
             fprintf(stderr, "ERROR pa_stream_write: %s\n",
                     pa_strerror(pa_context_errno(pb->pa_ctx)));
             atomic_store(&g_running, false);
+        } else {
+            pb->ul_written_bytes += to_write;
         }
     }
 
     pa_threaded_mainloop_unlock(pb->ml);
 }
 
-static uint32_t pa_bridge_get_uplink_latency_ms(pa_bridge_t *pb) {
+static uint32_t pa_bridge_get_uplink_latency_ms(pa_bridge_t *pb, int *out_neg) {
     pa_usec_t usec = 0;
     int neg = 0;
     pa_threaded_mainloop_lock(pb->ml);
     if (pb->pa_playback && pa_stream_get_state(pb->pa_playback) == PA_STREAM_READY) {
-        if (pa_stream_get_latency(pb->pa_playback, &usec, &neg) < 0 || neg) {
+        if (pa_stream_get_latency(pb->pa_playback, &usec, &neg) < 0) {
             usec = 0;
+            neg = -1;
         }
     }
     pa_threaded_mainloop_unlock(pb->ml);
+    if (out_neg) {
+        *out_neg = neg;
+    }
     return (uint32_t)(usec / 1000U);
 }
 
@@ -838,7 +857,8 @@ int main(int argc, char **argv) {
 
     uint64_t last_rx_ns = monotonic_ns();
     uint64_t last_fallback_tx_ns = last_rx_ns;
-    uint64_t last_stats_ns = last_rx_ns;
+    /* Emit first STATS after 3s, then every 10s */
+    uint64_t last_stats_ns = (last_rx_ns > 7000000000ULL) ? (last_rx_ns - 7000000000ULL) : 0;
 
     while (atomic_load(&g_running)) {
         struct pollfd pfd = {
@@ -942,10 +962,14 @@ int main(int argc, char **argv) {
             uint64_t dl_underrun = 0;
             dl_rb_stats(&pb.dl_rb, &dl_len, &dl_drop, &dl_underrun);
             uint32_t dl_ms = (uint32_t)((dl_len * 1000U) / (rate * 2U));
-            uint32_t ul_lat_ms = pa_bridge_get_uplink_latency_ms(&pb);
+            int ul_neg = 0;
+            uint32_t ul_lat_ms = pa_bridge_get_uplink_latency_ms(&pb, &ul_neg);
+            int32_t rx_peak = pb.rx_peak;
+            pb.rx_peak = 0;
             fprintf(stderr,
                     "STATS rx_pkts=%llu tx_pkts=%llu pkt_len=%zu tx_eagain=%llu "
-                    "dl_ms=%u dl_drop_b=%llu dl_underrun=%llu ul_lat_ms=%u ul_drop_b=%llu\n",
+                    "dl_ms=%u dl_drop_b=%llu dl_underrun=%llu "
+                    "ul_lat_ms=%u ul_neg=%d ul_wr_b=%llu ul_drop_b=%llu rx_peak=%d\n",
                     (unsigned long long)rx_pkts,
                     (unsigned long long)tx_pkts,
                     use_msbc ? (size_t)MSBC_PACKET_LEN : cvsd_pkt_len,
@@ -954,7 +978,10 @@ int main(int argc, char **argv) {
                     (unsigned long long)dl_drop,
                     (unsigned long long)dl_underrun,
                     ul_lat_ms,
-                    (unsigned long long)pb.ul_dropped_bytes);
+                    ul_neg,
+                    (unsigned long long)pb.ul_written_bytes,
+                    (unsigned long long)pb.ul_dropped_bytes,
+                    rx_peak);
             fflush(stderr);
         }
     }
