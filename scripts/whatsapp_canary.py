@@ -21,16 +21,41 @@ from pathlib import Path
 from whatsapp_phone.whatsapp.selectors import SelectorBundle, load_selectors
 
 
-async def _wait_any(page: object, selectors: tuple[str, ...], timeout_ms: int = 15_000) -> str | None:
-    per = max(500, timeout_ms // max(1, len(selectors)))
-    for sel in selectors:
-        try:
-            locator = page.locator(sel).first  # type: ignore[attr-defined]
-            if await locator.is_visible(timeout=per):
-                return sel
-        except Exception:
-            continue
-    return None
+async def _wait_any(
+    page: object,
+    selectors: tuple[str, ...],
+    timeout_ms: int = 15_000,
+    poll_interval_s: float = 0.25,
+) -> str | None:
+    if not selectors:
+        return None
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + (timeout_ms / 1000.0)
+    while True:
+        for sel in selectors:
+            try:
+                locator = page.locator(sel).first  # type: ignore[attr-defined]
+                if await locator.is_visible():
+                    return sel
+            except Exception:
+                continue
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return None
+        await asyncio.sleep(min(poll_interval_s, remaining))
+
+
+async def _log_page_diagnostics(page: object, prefix: str) -> None:
+    try:
+        url = getattr(page, "url", "")
+        title = await page.title()  # type: ignore[attr-defined]
+        snippet = await page.evaluate(  # type: ignore[attr-defined]
+            "() => (document.body && document.body.innerText || '')"
+            ".replace(/\\s+/g, ' ').slice(0, 300)"
+        )
+        print(f"{prefix} page url={url!r} title={title!r} text={snippet!r}", file=sys.stderr)
+    except Exception as exc:
+        print(f"{prefix} diagnostics unavailable: {exc}", file=sys.stderr)
 
 
 async def run_unauthenticated_canary(bundle: SelectorBundle) -> int:
@@ -39,11 +64,12 @@ async def run_unauthenticated_canary(bundle: SelectorBundle) -> int:
     failures: list[str] = []
     async with async_playwright() as pw:
         browser = await pw.chromium.launch(headless=True)
+        chrome_ver = browser.version or "131.0.0.0"
         context = await browser.new_context(
             viewport={"width": 1280, "height": 800},
             user_agent=(
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                f"(KHTML, like Gecko) Chrome/{chrome_ver} Safari/537.36"
             ),
         )
         page = await context.new_page()
@@ -58,7 +84,8 @@ async def run_unauthenticated_canary(bundle: SelectorBundle) -> int:
             page, bundle.linking_phone_number["link_with_phone_button"], timeout_ms=10_000
         )
         print(
-            f"[canary] link_with_phone_button: {'OK -> ' + link_btn_hit if link_btn_hit else 'MISSING'}"
+            "[canary] link_with_phone_button: "
+            f"{'OK -> ' + link_btn_hit if link_btn_hit else 'MISSING'}"
         )
         if not link_btn_hit:
             failures.append("linking_phone_number.link_with_phone_button")
@@ -78,6 +105,8 @@ async def run_unauthenticated_canary(bundle: SelectorBundle) -> int:
             if not next_hit:
                 failures.append("linking_phone_number.next_button")
 
+        if failures:
+            await _log_page_diagnostics(page, "[canary]")
         await browser.close()
 
     if failures:
@@ -126,6 +155,8 @@ async def run_authenticated_canary(
             if not call_btn:
                 failures.append("chat_and_dial.voice_call_button")
 
+        if failures:
+            await _log_page_diagnostics(page, "[canary-auth]")
         await context.close()
 
     if failures:

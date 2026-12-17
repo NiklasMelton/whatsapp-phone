@@ -22,7 +22,9 @@ logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
 DEFAULT_DBUS_POLICY_PATH = Path("/etc/dbus-1/system.d/whatsapp-phone.conf")
-DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path("/etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf")
+DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path(
+    "/etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf"
+)
 DEFAULT_PIPEWIRE_PULSE_CONF_PATH = Path(
     "/etc/pipewire/pipewire-pulse.conf.d/51-whatsapp-phone-pulse.conf"
 )
@@ -176,7 +178,11 @@ async def apply_infra_manifest(
             logger.warning("Could not sync PipeWire configs: %s", exc)
 
     if not allow_apt_upgrades or not shutil.which("apt-get") or os.geteuid() != 0:
-        if (flags_changed or audio_restart_needed) and os.geteuid() == 0 and shutil.which("systemctl"):
+        if (
+            (flags_changed or audio_restart_needed)
+            and os.geteuid() == 0
+            and shutil.which("systemctl")
+        ):
             proc = await asyncio.create_subprocess_exec(
                 "systemctl",
                 "restart",

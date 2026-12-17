@@ -326,7 +326,10 @@ class PlaywrightWhatsAppController:
                         for (const s of sels || []) {
                             try {
                                 const el = document.querySelector(s);
-                                if (el && (el.offsetParent !== null || el.getClientRects().length > 0)) {
+                                if (
+                                    el &&
+                                    (el.offsetParent !== null || el.getClientRects().length > 0)
+                                ) {
                                     return true;
                                 }
                             } catch (_) {}
@@ -336,7 +339,11 @@ class PlaywrightWhatsAppController:
                     const hasUseHere = [...document.querySelectorAll("button, div[role='button']")]
                         .some(el => {
                             const r = el.getBoundingClientRect();
-                            return r.width > 0 && r.height > 0 && /use here/i.test(el.innerText || "");
+                            return (
+                                r.width > 0 &&
+                                r.height > 0 &&
+                                /use here/i.test(el.innerText || "")
+                            );
                         });
                     return {
                         useHere: hasUseHere,

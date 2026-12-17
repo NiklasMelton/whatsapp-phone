@@ -12,7 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_phone.config import AudioConfig, BluetoothConfig
-from whatsapp_phone.paths import resolve_release_root
 from whatsapp_phone.hfp.at_parser import (
     ActiveCallSnapshot,
     CallSetupState,
@@ -27,6 +26,7 @@ from whatsapp_phone.hfp.interface import (
     HandsetStatus,
     HFPEventCallback,
 )
+from whatsapp_phone.paths import resolve_release_root
 
 logger = logging.getLogger(__name__)
 
