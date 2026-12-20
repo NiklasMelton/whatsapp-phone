@@ -1,0 +1,15 @@
+[Unit]
+Description=WhatsApp Phone Direct-Ethernet DHCP Server for Grandstream HT801 v2
+After=NetworkManager.service network.target
+Wants=NetworkManager.service
+
+[Service]
+Type=simple
+RuntimeDirectory=whatsapp-phone-ata-dhcp
+RuntimeDirectoryMode=0755
+ExecStart=/usr/sbin/dnsmasq --no-daemon --keep-in-foreground --conf-file=/etc/whatsapp-phone/dnsmasq-ata.conf
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

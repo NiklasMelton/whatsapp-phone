@@ -1,8 +1,8 @@
 """Declarative release-driven system package & Chromium update manager.
 
 Applies `infra.json` from a release directory safely (root-only, gated on
-call-idle by AtomicUpdater) so Debian's `chromium` and audio/Bluetooth packages
-stay current without ever restarting the browser mid-call.
+call-idle by AtomicUpdater) so Debian's `chromium`, PipeWire, and ATA DHCP
+configs stay current without ever restarting the browser mid-call.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from typing import Any
 logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
-DEFAULT_DBUS_POLICY_PATH = Path("/etc/dbus-1/system.d/whatsapp-phone.conf")
+DEFAULT_ATA_DHCP_CONF_PATH = Path("/etc/whatsapp-phone/dnsmasq-ata.conf")
 DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path(
     "/etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf"
 )
@@ -98,12 +98,12 @@ def _sync_file_if_changed(src: Path, dest: Path) -> bool:
     return True
 
 
-def sync_dbus_policy(
-    release_dir: Path, policy_dest: Path = DEFAULT_DBUS_POLICY_PATH
+def sync_ata_dhcp_config(
+    release_dir: Path, dhcp_dest: Path = DEFAULT_ATA_DHCP_CONF_PATH
 ) -> bool:
-    """Sync updated BlueZ D-Bus policy from release if changed; returns True if updated."""
-    src = release_dir / "install" / "config" / "dbus" / "whatsapp-phone.conf"
-    return _sync_file_if_changed(src, policy_dest)
+    """Sync direct-Ethernet Grandstream HT801 v2 dnsmasq DHCP config from release if changed."""
+    src = release_dir / "install" / "config" / "dnsmasq" / "whatsapp-phone-ata.conf"
+    return _sync_file_if_changed(src, dhcp_dest)
 
 
 def sync_pipewire_configs(
@@ -124,11 +124,11 @@ async def apply_infra_manifest(
     *,
     allow_apt_upgrades: bool = True,
     chromium_env_path: Path = DEFAULT_CHROMIUM_ENV_PATH,
-    dbus_policy_path: Path = DEFAULT_DBUS_POLICY_PATH,
+    ata_dhcp_conf_path: Path = DEFAULT_ATA_DHCP_CONF_PATH,
     pipewire_audio_conf_path: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
     pipewire_pulse_conf_path: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
 ) -> InfraApplyResult:
-    """Apply infra.json packages, pins, D-Bus policy, and Chromium flags on Debian/Pi OS."""
+    """Apply infra.json packages, pins, ATA DHCP config, PipeWire configs, and Chromium flags."""
     manifest_path = release_dir / "infra.json"
     if not manifest_path.is_file():
         return InfraApplyResult(ok=True, message="No infra.json in release.")
@@ -147,17 +147,17 @@ async def apply_infra_manifest(
     audio_restart_needed = False
     if os.geteuid() == 0:
         try:
-            if sync_dbus_policy(release_dir, dbus_policy_path) and shutil.which("systemctl"):
+            if sync_ata_dhcp_config(release_dir, ata_dhcp_conf_path) and shutil.which("systemctl"):
                 proc = await asyncio.create_subprocess_exec(
                     "systemctl",
-                    "reload",
-                    "dbus",
+                    "restart",
+                    "whatsapp-phone-ata-dhcp.service",
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL,
                 )
                 await proc.wait()
         except OSError as exc:
-            logger.warning("Could not sync D-Bus policy %s: %s", dbus_policy_path, exc)
+            logger.warning("Could not sync ATA DHCP config %s: %s", ata_dhcp_conf_path, exc)
 
         try:
             audio_restart_needed = sync_pipewire_configs(

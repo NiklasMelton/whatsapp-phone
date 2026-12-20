@@ -380,7 +380,7 @@ async def _default_infra_applier(release_dir: Path, allow_apt: bool) -> InfraApp
 
 
 async def _default_release_preparer(release_dir: Path) -> bool:
-    """Create isolated venv inside immutable release dir and build wp-sco-bridge if needed."""
+    """Create isolated venv inside immutable release dir and build wp-rtp-bridge if needed."""
     venv_dir = release_dir / ".venv"
     python_bin = shutil.which("python3") or "/usr/bin/python3"
 
@@ -389,13 +389,13 @@ async def _default_release_preparer(release_dir: Path) -> bool:
         pip = str(venv_dir / "bin" / "pip")
         subprocess.run([pip, "install", "--no-cache-dir", "--upgrade", "pip"], check=True)
         subprocess.run(
-            [pip, "install", "--no-cache-dir", f"{release_dir}[linux]"],
+            [pip, "install", "--no-cache-dir", str(release_dir)],
             check=True,
         )
-        sco_dir = release_dir / "native" / "sco_bridge"
-        sco_bin = sco_dir / "wp-sco-bridge"
-        if sco_dir.is_dir() and not sco_bin.is_file():
-            subprocess.run(["make", "-C", str(sco_dir)], check=True)
+        rtp_dir = release_dir / "native" / "rtp_bridge"
+        rtp_bin = rtp_dir / "wp-rtp-bridge"
+        if rtp_dir.is_dir() and not rtp_bin.is_file():
+            subprocess.run(["make", "-C", str(rtp_dir)], check=True)
         return True
 
     try:

@@ -8,9 +8,9 @@ from typing import Any
 
 import pytest
 
+from whatsapp_phone.ata.mock_ata import MockATABackend
 from whatsapp_phone.audio import MockPromptPlayer
 from whatsapp_phone.config import ConfigStore
-from whatsapp_phone.hfp.mock_hfp import MockHFPBackend
 from whatsapp_phone.speed_dial import SpeedDialStore
 from whatsapp_phone.state_machine import CallOrchestrator
 from whatsapp_phone.updater.atomic_updater import AtomicUpdater, atomic_symlink_swap
@@ -18,6 +18,7 @@ from whatsapp_phone.updater.infra_manager import (
     InfraApplyResult,
     InfraManifest,
     apply_infra_manifest,
+    sync_ata_dhcp_config,
     sync_pipewire_configs,
     write_chromium_flags_env,
 )
@@ -35,6 +36,7 @@ def test_infra_manifest_loads_and_writes_chromium_flags(tmp_path: Path) -> None:
     assert manifest.schema_version >= 1
     assert "chromium" in manifest.apt_ensure
     assert "chromium" in manifest.apt_upgrade
+    assert "bluez" not in manifest.apt_ensure
 
     env_file = tmp_path / "chromium-extra-flags.env"
     changed1 = write_chromium_flags_env(("--disable-features=Foo", "--lang=en-IE"), env_file)
@@ -104,18 +106,18 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
     cfg_store = ConfigStore(tmp_path)
     cfg = cfg_store.load()
     sd = SpeedDialStore(tmp_path)
-    hfp = MockHFPBackend()
+    ata = MockATABackend()
     wa = MockWhatsAppController()
     prompts = MockPromptPlayer()
     wifi = MockWiFiManager()
     orch = CallOrchestrator(
-        config=cfg, speed_dial=sd, hfp=hfp, whatsapp=wa, prompts=prompts
+        config=cfg, speed_dial=sd, ata=ata, whatsapp=wa, prompts=prompts
     )
     services = AppServices(
         config_store=cfg_store,
         speed_dial=sd,
         orchestrator=orch,
-        hfp=hfp,
+        ata=ata,
         whatsapp=wa,
         prompts=prompts,
         wifi=wifi,
@@ -125,20 +127,23 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
     # Advanced settings update
     updated = services.update_advanced_config(
         {
-            "sco_codec": "cvsd",
-            "paired_address": "aa:bb:cc:dd:ee:ff",
-            "ring_cadence_sec": 3.5,
+            "rtp_codec": "pcmu",
+            "ata_server_ip": "10.77.0.1",
+            "sip_port": 5062,
+            "sip_user": "1002",
+            "options_interval_sec": 20.0,
             "auto_upgrade_chromium": False,
             "github_repo": "Niklasmelton/whatsapp-phone",
         }
     )
-    assert updated.audio.sco_codec == "cvsd"
-    assert updated.bluetooth.paired_address == "AA:BB:CC:DD:EE:FF"
-    assert updated.bluetooth.ring_cadence_sec == 3.5
+    assert updated.audio.rtp_codec == "pcmu"
+    assert updated.ata.sip_port == 5062
+    assert updated.ata.sip_user == "1002"
+    assert updated.ata.options_interval_sec == 20.0
     assert updated.updater.auto_upgrade_chromium is False
 
-    with pytest.raises(ValueError, match="sco_codec"):
-        services.update_advanced_config({"sco_codec": "invalid"})
+    with pytest.raises(ValueError, match="rtp_codec"):
+        services.update_advanced_config({"rtp_codec": "invalid"})
 
     # Hot-reload selectors override
     base = services.get_active_selectors().to_dict()
@@ -161,13 +166,17 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
     assert not (tmp_path / OVERRIDE_FILENAME).exists()
 
 
-def test_sync_pipewire_configs_copies_low_latency_audio_and_pulse_files(tmp_path: Path) -> None:
+def test_sync_pipewire_and_ata_dhcp_configs(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     audio_dest = tmp_path / "pipewire.conf.d" / "51-whatsapp-phone-audio.conf"
     pulse_dest = tmp_path / "pipewire-pulse.conf.d" / "51-whatsapp-phone-pulse.conf"
+    dhcp_dest = tmp_path / "whatsapp-phone" / "dnsmasq-ata.conf"
 
     assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is True
     assert "default.clock.quantum" in audio_dest.read_text(encoding="utf-8")
     assert "pulse.default.tlength" in pulse_dest.read_text(encoding="utf-8")
-    # Second sync with identical contents reports no change
     assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is False
+
+    assert sync_ata_dhcp_config(repo_root, dhcp_dest=dhcp_dest) is True
+    assert "dhcp-option=66" in dhcp_dest.read_text(encoding="utf-8")
+    assert sync_ata_dhcp_config(repo_root, dhcp_dest=dhcp_dest) is False

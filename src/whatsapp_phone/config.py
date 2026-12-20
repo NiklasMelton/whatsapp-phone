@@ -12,6 +12,7 @@ from typing import Any
 
 DEFAULT_STATE_DIR = Path("/var/lib/whatsapp-phone")
 DEFAULT_GITHUB_REPO = "Niklasmelton/whatsapp-phone"
+DEFAULT_ATA_DIAL_PLAN = "{ x+ | *x+ | **x+ | *xx*x+ }"
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -69,18 +70,27 @@ def resolve_state_dir(override: Path | str | None = None) -> Path:
 class AudioConfig:
     speaker_volume: float = 0.85  # 0.0 .. 1.5
     mic_gain: float = 0.85  # 0.0 .. 1.5
-    sco_codec: str = "auto"  # "auto" (mSBC wideband w/ CVSD fallback) | "msbc" | "cvsd"
+    rtp_codec: str = "auto"  # "auto" (PCMA/PCMU matching HT801 v2 offer) | "pcma" | "pcmu"
     virtual_sink: str = "whatsapp_handset_sink"
     virtual_source: str = "whatsapp_handset_mic"
     virtual_mic_sink: str = "whatsapp_mic_sink"
 
 
 @dataclass(slots=True)
-class BluetoothConfig:
-    device_name_prefix: str = "Cell2Jack"
-    paired_address: str | None = None
-    reconnect_interval_sec: float = 5.0
-    ring_cadence_sec: float = 4.0
+class ATAConfig:
+    """Direct-Ethernet Grandstream HT801 v2 SIP/RTP settings."""
+
+    ethernet_interface: str = "eth0"
+    server_ip: str = "10.77.0.1"
+    sip_bind_host: str = "0.0.0.0"
+    sip_port: int = 5060
+    sip_user: str = "1001"
+    sip_password: str = ""
+    rtp_port_min: int = 16384
+    rtp_port_max: int = 16484
+    options_interval_sec: float = 15.0
+    dhcp_lease_file: str = "/run/whatsapp-phone-ata-dhcp/leases"
+    dial_plan: str = DEFAULT_ATA_DIAL_PLAN
 
 
 @dataclass(slots=True)
@@ -110,7 +120,7 @@ class AppConfig:
     web_host: str = "0.0.0.0"
     web_port: int = 80
     audio: AudioConfig = field(default_factory=AudioConfig)
-    bluetooth: BluetoothConfig = field(default_factory=BluetoothConfig)
+    ata: ATAConfig = field(default_factory=ATAConfig)
     wifi: WiFiConfig = field(default_factory=WiFiConfig)
     updater: UpdaterConfig = field(default_factory=UpdaterConfig)
 
@@ -120,9 +130,11 @@ class AppConfig:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AppConfig:
         audio_raw = data.get("audio", {})
-        bt_raw = data.get("bluetooth", {})
+        ata_raw = data.get("ata", {})
         wifi_raw = data.get("wifi", {})
         upd_raw = data.get("updater", {})
+        rtp_min = max(1024, min(65000, int(ata_raw.get("rtp_port_min", 16384))))
+        rtp_max = max(rtp_min + 2, min(65534, int(ata_raw.get("rtp_port_max", 16484))))
         return cls(
             default_country_code=_normalize_country_code(
                 str(data.get("default_country_code", "+353"))
@@ -134,20 +146,30 @@ class AppConfig:
             audio=AudioConfig(
                 speaker_volume=_clamp(float(audio_raw.get("speaker_volume", 0.85)), 0.0, 1.5),
                 mic_gain=_clamp(float(audio_raw.get("mic_gain", 0.85)), 0.0, 1.5),
-                sco_codec=_validate_codec(str(audio_raw.get("sco_codec", "auto"))),
+                rtp_codec=_validate_rtp_codec(str(audio_raw.get("rtp_codec", "auto"))),
                 virtual_sink=str(audio_raw.get("virtual_sink", "whatsapp_handset_sink")),
                 virtual_source=_migrate_virtual_source(
                     str(audio_raw.get("virtual_source", "whatsapp_handset_mic"))
                 ),
                 virtual_mic_sink=str(audio_raw.get("virtual_mic_sink", "whatsapp_mic_sink")),
             ),
-            bluetooth=BluetoothConfig(
-                device_name_prefix=str(bt_raw.get("device_name_prefix", "Cell2Jack")),
-                paired_address=(
-                    str(bt_raw["paired_address"]) if bt_raw.get("paired_address") else None
+            ata=ATAConfig(
+                ethernet_interface=str(ata_raw.get("ethernet_interface", "eth0")).strip() or "eth0",
+                server_ip=str(ata_raw.get("server_ip", "10.77.0.1")).strip() or "10.77.0.1",
+                sip_bind_host=str(ata_raw.get("sip_bind_host", "0.0.0.0")).strip() or "0.0.0.0",
+                sip_port=max(1024, min(65535, int(ata_raw.get("sip_port", 5060)))),
+                sip_user=str(ata_raw.get("sip_user", "1001")).strip() or "1001",
+                sip_password=str(ata_raw.get("sip_password", "")),
+                rtp_port_min=rtp_min,
+                rtp_port_max=rtp_max,
+                options_interval_sec=max(
+                    5.0, min(120.0, float(ata_raw.get("options_interval_sec", 15.0)))
                 ),
-                reconnect_interval_sec=max(1.0, float(bt_raw.get("reconnect_interval_sec", 5.0))),
-                ring_cadence_sec=max(1.0, float(bt_raw.get("ring_cadence_sec", 4.0))),
+                dhcp_lease_file=str(
+                    ata_raw.get("dhcp_lease_file", "/run/whatsapp-phone-ata-dhcp/leases")
+                ),
+                dial_plan=str(ata_raw.get("dial_plan", DEFAULT_ATA_DIAL_PLAN)).strip()
+                or DEFAULT_ATA_DIAL_PLAN,
             ),
             wifi=WiFiConfig(
                 ap_ssid=str(wifi_raw.get("ap_ssid", "WhatsAppPhone-Setup")),
@@ -203,9 +225,9 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
-def _validate_codec(codec: str) -> str:
+def _validate_rtp_codec(codec: str) -> str:
     normalized = codec.strip().lower()
-    if normalized in {"auto", "msbc", "cvsd"}:
+    if normalized in {"auto", "pcma", "pcmu"}:
         return normalized
     return "auto"
 

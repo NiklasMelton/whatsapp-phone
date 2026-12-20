@@ -1,8 +1,8 @@
 """Main asyncio daemon entrypoint for whatsapp-phone.
 
-Runs the CallOrchestrator, HFP gateway, WhatsApp CDP controller, and passwordless
-local Web UI (port 80 by default). Supports --mock mode for macOS/Linux testing
-without Cell2Jack or Chromium attached.
+Runs the CallOrchestrator, Grandstream HT801 v2 SIP/RTP gateway, WhatsApp CDP
+controller, and passwordless local Web UI (port 80 by default). Supports --mock
+mode for macOS/Linux testing without an HT801 v2 or Chromium attached.
 """
 
 from __future__ import annotations
@@ -14,11 +14,11 @@ import logging
 import signal
 from pathlib import Path
 
+from whatsapp_phone.ata.interface import ATABackend
+from whatsapp_phone.ata.mock_ata import MockATABackend
+from whatsapp_phone.ata.sip_gateway import GrandstreamSIPGateway
 from whatsapp_phone.audio import MockPromptPlayer, PipeWirePromptPlayer, PromptPlayer
 from whatsapp_phone.config import ConfigStore, resolve_state_dir
-from whatsapp_phone.hfp.bluez_ag import BlueZHFPGateway
-from whatsapp_phone.hfp.interface import HFPBackend
-from whatsapp_phone.hfp.mock_hfp import MockHFPBackend
 from whatsapp_phone.speed_dial import SpeedDialStore
 from whatsapp_phone.state_machine import CallOrchestrator, NetworkSnapshot
 from whatsapp_phone.web.app import AppServices, create_app
@@ -46,20 +46,20 @@ async def run_daemon(
     config = config_store.load()
     speed_dial = SpeedDialStore(resolved_state)
 
-    hfp: HFPBackend
+    ata: ATABackend
     whatsapp: WhatsAppController
     prompts: PromptPlayer
     wifi: WiFiManager
 
     if mock:
         logger.info("Starting whatsapp-phone in MOCK mode (state_dir=%s)", resolved_state)
-        hfp = MockHFPBackend(connected=True, auto_slc=True)
+        ata = MockATABackend(connected=True)
         whatsapp = MockWhatsAppController(linked=False)
         prompts = MockPromptPlayer()
         wifi = MockWiFiManager(connected=True, ssid="MockHomeWiFi", ip_address="192.168.1.42")
     else:
         logger.info("Starting whatsapp-phone appliance daemon (state_dir=%s)", resolved_state)
-        hfp = BlueZHFPGateway(config.bluetooth, config.audio)
+        ata = GrandstreamSIPGateway(config.ata, config.audio)
         whatsapp = PlaywrightWhatsAppController(cdp_url=config.cdp_url, state_dir=resolved_state)
         prompts = PipeWirePromptPlayer(config.audio)
         wifi = NetworkManagerWiFi(config.wifi, state_dir=resolved_state)
@@ -80,7 +80,7 @@ async def run_daemon(
     orchestrator = CallOrchestrator(
         config=config,
         speed_dial=speed_dial,
-        hfp=hfp,
+        ata=ata,
         whatsapp=whatsapp,
         prompts=prompts,
         network_provider=_network_snapshot,
@@ -91,7 +91,7 @@ async def run_daemon(
         config_store=config_store,
         speed_dial=speed_dial,
         orchestrator=orchestrator,
-        hfp=hfp,
+        ata=ata,
         whatsapp=whatsapp,
         prompts=prompts,
         wifi=wifi,
@@ -105,9 +105,9 @@ async def run_daemon(
         logger.exception("Initial Wi-Fi status refresh failed; continuing to start Web UI")
 
     try:
-        await hfp.start()
+        await ata.start()
     except Exception:
-        logger.exception("HFP Bluetooth startup failed; Web UI will still start for diagnostics")
+        logger.exception("HT801 v2 SIP gateway startup failed; Web UI will still start")
 
     try:
         await whatsapp.start()
@@ -142,13 +142,13 @@ async def run_daemon(
             task.cancel()
     finally:
         await whatsapp.stop()
-        await hfp.stop()
+        await ata.stop()
         logger.info("whatsapp-phone daemon stopped cleanly")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="whatsapp-phone appliance daemon")
-    parser.add_argument("--mock", action="store_true", help="Run with mock HFP/WhatsApp/Wi-Fi")
+    parser.add_argument("--mock", action="store_true", help="Run with mock ATA/WhatsApp/Wi-Fi")
     parser.add_argument("--state-dir", type=Path, default=None, help="Persistent state directory")
     parser.add_argument("--host", type=str, default=None, help="Web UI bind host override")
     parser.add_argument("--port", type=int, default=None, help="Web UI port override")

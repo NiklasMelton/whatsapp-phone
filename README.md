@@ -1,19 +1,29 @@
 # `whatsapp-phone`
 
-Turnkey, appliance-grade standalone Linux software stack for a **Raspberry Pi 4 Model B (4 GB RAM, 32 GB microSD)** that turns a regular landline telephone plugged into a **Cell2Jack Bluetooth phone adapter** into a reliable 24/7 **WhatsApp Voice Phone**.
+Turnkey, appliance-grade standalone Linux software stack for a **Raspberry Pi 4 Model B (4 GB RAM, 32 GB microSD)** that turns a regular landline telephone plugged into a **Grandstream HT801 v2 Analog Telephone Adapter (ATA)** (connected directly to the Pi via Ethernet) into a reliable 24/7 **WhatsApp Voice Phone**.
+
+## Hardware Wiring
+
+```text
+[Home Wi-Fi Router] ~~~ (wlan0) ~~~ [Raspberry Pi 4] --- (eth0 direct Ethernet) --- [Grandstream HT801 v2 (NET)] --- (PHONE RJ11) --- [Landline Telephone]
+```
+
+- **Raspberry Pi `wlan0`**: Connects to home Wi-Fi for internet access and serves the local Admin Web UI at `http://whatsapp-phone.local` (or `WhatsAppPhone-Setup` captive portal at `192.168.4.1`).
+- **Raspberry Pi `eth0`**: Dedicated point-to-point static link (`10.77.0.1/24`, `ipv4.never-default=yes`) running a dedicated DHCP server (`whatsapp-phone-ata-dhcp.service`) with DHCP Option 66 & 160 auto-provisioning (`http://10.77.0.1/provision`).
+- **Grandstream HT801 v2**: Factory-default unit gets a `10.77.0.x` IP automatically, fetches `cfg.xml` from the Pi, registers over SIP UDP port `5060`, and drives the analog landline telephone (dial tone, DTMF, 45–90 Vrms ring voltage, FSK Caller ID, and full-duplex G.711 audio).
 
 ## Recommended Operating System
 
 **Raspberry Pi OS Lite (64-bit) — Debian 13 (Trixie)**
-- **Why Trixie (64-bit) over Bookworm:** Long-term Chromium WebRTC & security support (WhatsApp Web aggressively deprecates older Chromium builds), modern PipeWire 1.4 + WirePlumber 0.5 (SPA-JSON configs), BlueZ 5.79+, NetworkManager by default, and Python 3.13.
+- **Why Trixie (64-bit) over Bookworm:** Long-term Chromium WebRTC & security support (WhatsApp Web aggressively deprecates older Chromium builds), modern PipeWire 1.4 + WirePlumber 0.5, NetworkManager by default, and Python 3.13.
 - **Why Lite (headless):** Zero desktop bloat, lower RAM footprint for Chromium WebRTC (paired with `zram` swap), and deterministic `Xvfb` virtual display.
 
 ## Architecture Summary
 
-- **Bluetooth HFP Audio Gateway (`hfp/` + `native/sco_bridge/`):**
-  - Owns BlueZ `Profile1` (`0x111F`) directly (WirePlumber HFP AG disabled — zero profile conflicts).
-  - Full HFP 1.7 AT command control (`ATD`, `AT+BLDN`, `ATA`, `AT+CHUP`, `AT+VTS`, `+CIEV`, `RING`, `+CLIP`).
-  - Permanent PipeWire virtual nodes (`whatsapp_handset_sink` / `whatsapp_handset_source`) ensure Chromium WebRTC never loses its audio device when Cell2Jack power-cycles.
+- **Grandstream HT801 v2 SIP/RTP Gateway (`ata/` + `native/rtp_bridge/`):**
+  - Lightweight built-in RFC 3261 UDP SIP server + B2BUA (`GrandstreamSIPGateway`) with MD5 Digest auth, `OPTIONS` keepalives, early-media `183 Session Progress` (so WhatsApp Web's own ringback tone plays in the handset), full Caller ID (`From` + `P-Asserted-Identity`), and `Test Ring` support.
+  - Zero-touch XML auto-provisioning (`/provision/cfg.xml` and `/provision/cfg<MAC>.xml`) delivered automatically via DHCP Option 66 & 160 over `eth0`.
+  - Native C `wp-rtp-bridge` pumps low-latency G.711 (`PCMA` / `PCMU`, 8 kHz, 20 ms frames) RTP audio and RFC 4733 DTMF directly between the HT801 v2 and permanent PipeWire virtual nodes (`whatsapp_handset_sink` / `whatsapp_handset_mic`), so Chromium WebRTC never loses its audio device when the ATA reboots.
 - **WhatsApp Web Controller (`whatsapp/`):**
   - Headless Chromium (`Xvfb`) controlled semantically via Playwright/CDP with externalized [`selectors.json`](selectors.json).
   - Supports both **8-character phone-number pairing code** and **live QR code** linking.
@@ -31,7 +41,3 @@ Turnkey, appliance-grade standalone Linux software stack for a **Raspberry Pi 4 
 pytest
 mypy src
 ```
-
-## Legacy Prototype
-
-The earlier macOS Swift prototype is archived under [`legacy/macos-prototype/`](legacy/macos-prototype/).

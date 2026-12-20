@@ -11,14 +11,17 @@ from whatsapp_phone.config import DEFAULT_GITHUB_REPO, AppConfig, ConfigStore
 from whatsapp_phone.whatsapp.selectors import load_selectors
 
 
-def test_default_config_targets_ireland_and_owner_repo(tmp_path: Path) -> None:
+def test_default_config_targets_ireland_and_ht801_defaults(tmp_path: Path) -> None:
     store = ConfigStore(tmp_path)
     cfg = store.load()
     assert cfg.default_country_code == "+353"
     assert cfg.timezone == "Europe/Dublin"
     assert cfg.updater.github_repo == DEFAULT_GITHUB_REPO == "Niklasmelton/whatsapp-phone"
-    assert cfg.audio.sco_codec == "auto"
-    assert cfg.bluetooth.device_name_prefix == "Cell2Jack"
+    assert cfg.audio.rtp_codec == "auto"
+    assert cfg.ata.ethernet_interface == "eth0"
+    assert cfg.ata.server_ip == "10.77.0.1"
+    assert cfg.ata.sip_port == 5060
+    assert cfg.ata.sip_user == "1001"
     assert cfg.wifi.ap_ssid == "WhatsAppPhone-Setup"
     assert cfg.wifi.ap_ip == "192.168.4.1"
 
@@ -28,7 +31,9 @@ def test_atomic_config_roundtrip_and_bounds(tmp_path: Path) -> None:
     cfg = AppConfig(default_country_code="44")
     cfg.audio.speaker_volume = 1.2
     cfg.audio.mic_gain = 0.7
-    cfg.audio.sco_codec = "cvsd"
+    cfg.audio.rtp_codec = "pcmu"
+    cfg.ata.sip_user = "2001"
+    cfg.ata.sip_port = 5070
     store.save(cfg)
 
     assert store.path.is_file()
@@ -39,7 +44,9 @@ def test_atomic_config_roundtrip_and_bounds(tmp_path: Path) -> None:
     assert reloaded.default_country_code == "+44"
     assert reloaded.audio.speaker_volume == pytest.approx(1.2)
     assert reloaded.audio.mic_gain == pytest.approx(0.7)
-    assert reloaded.audio.sco_codec == "cvsd"
+    assert reloaded.audio.rtp_codec == "pcmu"
+    assert reloaded.ata.sip_user == "2001"
+    assert reloaded.ata.sip_port == 5070
 
 
 def test_corrupted_config_falls_back_safely(tmp_path: Path) -> None:

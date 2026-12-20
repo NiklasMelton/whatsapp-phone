@@ -52,6 +52,58 @@
     });
   });
 
+  function renderAtaStatus(handset) {
+    const handsetCard = $("card-handset");
+    const registered = Boolean(handset.registered);
+    const linkUp = Boolean(handset.ethernet_link_up);
+
+    if (registered) {
+      handsetCard.className = "stat-card ok";
+      $("stat-handset").textContent = "Registered";
+      $("stat-handset-sub").textContent = handset.ata_ip
+        ? `${handset.ata_ip}${handset.codec ? " (" + handset.codec + ")" : ""}`
+        : (handset.device_name || "Grandstream HT801 v2");
+    } else if (linkUp) {
+      handsetCard.className = "stat-card warn";
+      $("stat-handset").textContent = "Ethernet Up";
+      $("stat-handset-sub").textContent = handset.dhcp_lease_ip
+        ? `DHCP ${handset.dhcp_lease_ip} (waiting SIP...)`
+        : "Waiting for HT801 v2 DHCP/SIP...";
+    } else {
+      handsetCard.className = "stat-card bad";
+      $("stat-handset").textContent = "Disconnected";
+      $("stat-handset-sub").textContent = "Plug Ethernet into HT801 v2";
+    }
+
+    $("section-ata").classList.toggle("hidden", registered);
+
+    const summary = $("ata-link-summary");
+    if (summary) {
+      if (registered) {
+        summary.textContent = `Registered as ${handset.sip_user || "1001"} from ${handset.ata_ip || "unknown"}`;
+      } else if (linkUp && handset.dhcp_lease_ip) {
+        summary.textContent = `Ethernet link UP — HT801 v2 leased ${handset.dhcp_lease_ip}${handset.ata_mac ? " (" + handset.ata_mac + ")" : ""}. Waiting for SIP REGISTER...`;
+      } else if (linkUp) {
+        summary.textContent = "Ethernet link UP — waiting for HT801 v2 to request DHCP IP...";
+      } else {
+        summary.textContent = "Ethernet link DOWN — plug an Ethernet cable between Raspberry Pi and HT801 v2 NET port.";
+      }
+    }
+
+    const advDetails = $("adv-ata-details");
+    if (advDetails) {
+      const parts = [
+        `Ethernet: ${linkUp ? "UP" : "DOWN"}`,
+        `SIP: ${registered ? "Registered" : "Not Registered"}`,
+      ];
+      if (handset.ata_ip) parts.push(`IP: ${handset.ata_ip}`);
+      if (handset.ata_mac) parts.push(`MAC: ${handset.ata_mac}`);
+      if (handset.user_agent) parts.push(`UA: ${handset.user_agent}`);
+      if (handset.media_active) parts.push(`RTP: Active (${handset.codec || "G.711"})`);
+      advDetails.textContent = parts.join(" | ");
+    }
+  }
+
   // Live Status Polling
   async function refreshStatus() {
     try {
@@ -65,10 +117,7 @@
         : (s.wifi.ap_mode ? "Setup Hotspot" : "Offline");
       $("stat-wifi-sub").textContent = s.wifi.ip_address || "Not connected";
 
-      const handsetCard = $("card-handset");
-      handsetCard.className = "stat-card " + (s.handset.connected ? "ok" : "bad");
-      $("stat-handset").textContent = s.handset.connected ? "Connected" : "Disconnected";
-      $("stat-handset-sub").textContent = s.handset.device_name || "Waiting for Cell2Jack";
+      renderAtaStatus(s.handset || {});
 
       const waCard = $("card-wa");
       const linkState = s.whatsapp.link_state || "disconnected";
@@ -102,127 +151,13 @@
     } catch (_) {}
   }
 
-  // Bluetooth Cell2Jack Pairing (Main card hidden once paired; Forget lives in Advanced drawer)
-  function renderBtDevices(devices, hasPairedFlag) {
-    const pairedDevices = devices.filter((d) => d.paired);
-    const hasPaired = typeof hasPairedFlag === "boolean" ? hasPairedFlag : pairedDevices.length > 0;
-
-    // Hide pairing section completely when already paired
-    $("section-bluetooth").classList.toggle("hidden", hasPaired);
-
-    // Main pairing card: only show unpaired / discoverable devices to Pair & Connect
-    const list = $("bt-device-list");
-    list.innerHTML = "";
-    const candidates = devices.filter((d) => !d.paired);
-    if (!hasPaired) {
-      if (!candidates.length) {
-        list.innerHTML = '<div class="hint">Put Cell2Jack in pairing mode and tap Scan for Cell2Jack.</div>';
-      } else {
-        candidates.forEach((d) => {
-          const div = document.createElement("div");
-          div.className = "list-item";
-          const badge = d.is_cell2jack ? "Cell2Jack Found" : "Nearby";
-          const rssiText = d.rssi !== null && d.rssi !== undefined ? ` (${d.rssi} dBm)` : "";
-          div.innerHTML = `
-            <div>
-              <span class="sd-key-pill">${badge}</span>
-              <strong>${d.name}</strong>
-              <div class="stat-sub">${d.address}${rssiText}</div>
-            </div>
-            <button class="btn primary" data-bt-pair="${d.address}">Pair &amp; Connect</button>
-          `;
-          list.appendChild(div);
-        });
-      }
-    }
-
-    // Advanced drawer: show paired devices with Forget button only
-    const advList = $("adv-bt-paired-list");
-    if (advList) {
-      advList.innerHTML = "";
-      if (!pairedDevices.length) {
-        advList.innerHTML = '<div class="hint">No Bluetooth adapter currently paired.</div>';
-      } else {
-        pairedDevices.forEach((d) => {
-          const div = document.createElement("div");
-          div.className = "list-item";
-          const stateText = d.connected ? "Connected" : "Paired (idle)";
-          div.innerHTML = `
-            <div>
-              <span class="sd-key-pill">${stateText}</span>
-              <strong>${d.name}</strong>
-              <div class="stat-sub">${d.address}</div>
-            </div>
-            <button class="btn danger" data-bt-forget="${d.address}">Forget Bluetooth</button>
-          `;
-          advList.appendChild(div);
-        });
-      }
-    }
-
-    list.querySelectorAll("[data-bt-pair]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const addr = btn.dataset.btPair;
-        $("bt-msg").textContent = `Pairing and connecting to ${addr} (up to 25s)...`;
-        try {
-          const res = await api("/api/bluetooth/pair", {
-            method: "POST",
-            body: JSON.stringify({ address: addr }),
-          });
-          $("bt-msg").textContent = res.message;
-          await loadBtDevices();
-          refreshStatus();
-        } catch (err) {
-          $("bt-msg").textContent = err.message;
-        }
-      });
-    });
-
-    if (advList) {
-      advList.querySelectorAll("[data-bt-forget]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const addr = btn.dataset.btForget;
-          if (!confirm(`Forget paired Bluetooth device ${addr}? You will need to pair it again.`)) {
-            return;
-          }
-          $("adv-conn-msg").textContent = `Forgetting ${addr}...`;
-          try {
-            const res = await api("/api/bluetooth/" + encodeURIComponent(addr), { method: "DELETE" });
-            $("adv-conn-msg").textContent = res.message;
-            await loadBtDevices();
-            refreshStatus();
-          } catch (err) {
-            $("adv-conn-msg").textContent = err.message;
-          }
-        });
-      });
-    }
-  }
-
-  async function loadBtDevices() {
-    try {
-      const res = await api("/api/bluetooth/devices");
-      renderBtDevices(res.devices || [], res.has_paired);
-    } catch (_) {}
-  }
-
-  $("btn-bt-scan").addEventListener("click", async () => {
-    const btn = $("btn-bt-scan");
+  $("btn-ata-refresh").addEventListener("click", async () => {
+    const btn = $("btn-ata-refresh");
     btn.disabled = true;
-    $("bt-msg").textContent = "Scanning for nearby Bluetooth adapters (8 seconds)...";
     try {
-      const res = await api("/api/bluetooth/scan", {
-        method: "POST",
-        body: JSON.stringify({ duration_sec: 8 }),
-      });
-      const devices = res.devices || [];
-      renderBtDevices(devices, res.has_paired);
-      const foundC2J = devices.filter((d) => !d.paired && d.is_cell2jack).length;
-      $("bt-msg").textContent = foundC2J
-        ? `Found ${foundC2J} Cell2Jack adapter(s)! Tap Pair & Connect below.`
-        : `Scan complete (${devices.filter((d) => !d.paired).length} device(s) found).`;
-    } catch (err) {
-      $("bt-msg").textContent = err.message;
+      const res = await api("/api/ata/status");
+      renderAtaStatus(res.handset || {});
+    } catch (_) {
     } finally {
       btn.disabled = false;
     }
@@ -427,7 +362,7 @@
 
   $("advanced-drawer").addEventListener("toggle", () => {
     if ($("advanced-drawer").open) {
-      loadBtDevices();
+      refreshStatus();
       if (!$("adv-selectors-json").value) loadSelectorsEditor();
     }
   });
@@ -439,11 +374,14 @@
       await api("/api/advanced/config", {
         method: "POST",
         body: JSON.stringify({
-          sco_codec: $("adv-codec").value,
-          device_name_prefix: $("adv-bt-prefix").value,
-          paired_address: $("adv-bt-mac").value || null,
-          ring_cadence_sec: Number($("adv-ring-cadence").value),
-          reconnect_interval_sec: Number($("adv-bt-reconnect").value),
+          rtp_codec: $("adv-codec").value,
+          ata_interface: $("adv-ata-iface").value,
+          ata_server_ip: $("adv-ata-ip").value,
+          sip_port: Number($("adv-sip-port").value),
+          sip_user: $("adv-sip-user").value,
+          sip_password: $("adv-sip-pass").value,
+          dial_plan: $("adv-dial-plan").value,
+          options_interval_sec: Number($("adv-options-interval").value),
           github_repo: $("adv-github-repo").value,
           check_hour_local: Number($("adv-check-hour").value),
           auto_update_enabled: $("adv-auto-update").checked,
@@ -551,7 +489,6 @@
   });
 
   refreshStatus();
-  loadBtDevices();
   loadSpeedDial();
   setInterval(refreshStatus, 3000);
 })();

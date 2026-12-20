@@ -21,9 +21,9 @@
         <div class="stat-sub" id="stat-wifi-sub">{{ status.wifi.ip_address or "Setup Mode" }}</div>
       </div>
       <div class="stat-card" id="card-handset">
-        <div class="stat-label">Landline Handset</div>
-        <div class="stat-value" id="stat-handset">{{ "Connected" if status.handset.connected else "Disconnected" }}</div>
-        <div class="stat-sub" id="stat-handset-sub">{{ status.handset.device_name or "Waiting for Cell2Jack" }}</div>
+        <div class="stat-label">Grandstream HT801 v2</div>
+        <div class="stat-value" id="stat-handset">{{ "Registered" if status.handset.registered else "Waiting for ATA" }}</div>
+        <div class="stat-sub" id="stat-handset-sub">{{ status.handset.ata_ip or "Connect Ethernet cable" }}</div>
       </div>
       <div class="stat-card" id="card-wa">
         <div class="stat-label">WhatsApp</div>
@@ -32,17 +32,28 @@
       </div>
     </section>
 
-    <!-- Bluetooth Landline Adapter (Hidden automatically once paired) -->
-    <section class="card {{ 'hidden' if status.handset.connected else '' }}" id="section-bluetooth">
-      <h2>Pair Landline Adapter (Cell2Jack)</h2>
+    <!-- Grandstream HT801 v2 Setup (Hidden automatically once registered) -->
+    <section class="card {{ 'hidden' if status.handset.registered else '' }}" id="section-ata">
+      <h2>Connect Grandstream HT801 v2</h2>
       <p class="hint">
-        Put your Cell2Jack adapter in pairing mode (blue light flashing), then tap <strong>Scan for Cell2Jack</strong>.
+        Connect an Ethernet cable directly between the Raspberry Pi and the HT801 v2 <strong>NET</strong> port,
+        and plug your landline telephone into the HT801 v2 <strong>PHONE</strong> port.
+        A factory-default HT801 v2 configures itself automatically over DHCP Option 66.
       </p>
+      <div id="ata-link-summary" class="feedback"></div>
+      <ol class="steps">
+        <li>Ensure the HT801 v2 is powered on and plugged directly into the Raspberry Pi Ethernet port.</li>
+        <li>Wait ~30 seconds for DHCP + automatic SIP provisioning (<strong>NET</strong> LED solid, <strong>PHONE</strong> LED steady).</li>
+        <li>If your HT801 v2 was previously configured manually, either factory-reset it (dial <code>***</code> then <code>99</code>) or configure <strong>FXS Port</strong> manually with:
+          Primary SIP Server <code>{{ status.settings.ata_server_ip }}</code>,
+          SIP User ID <code>{{ status.settings.sip_user }}</code> (no password required by default),
+          Dial Plan <code>{{ status.settings.dial_plan }}</code>.
+        </li>
+      </ol>
       <div class="btn-row">
-        <button type="button" id="btn-bt-scan" class="btn primary">Scan for Cell2Jack</button>
+        <button type="button" id="btn-ata-refresh" class="btn primary">Refresh HT801 v2 Status</button>
+        <a href="/provision/cfg.xml" class="btn">Download cfg.xml</a>
       </div>
-      <div id="bt-msg" class="feedback"></div>
-      <div id="bt-device-list" class="list" style="margin-top: 10px;"></div>
     </section>
 
     <!-- WhatsApp Linking -->
@@ -87,7 +98,7 @@
     <!-- Speed Dial -->
     <section class="card">
       <h2>Speed Dial</h2>
-      <p class="hint">Pick up the landline handset and dial the shortcut key (e.g. <strong>1</strong>) to call immediately.</p>
+      <p class="hint">Pick up the landline handset and dial the shortcut key (e.g. <strong>1</strong> or <strong>1#</strong>) to call immediately.</p>
       <div id="speed-dial-list" class="list"></div>
       <form id="speed-dial-form" class="grid-form">
         <input type="text" id="sd-key" placeholder="Key (e.g. 1)" maxlength="4" required>
@@ -157,28 +168,37 @@
     <details class="card advanced-drawer" id="advanced-drawer">
       <summary>Advanced Configuration (Technical)</summary>
       <div class="advanced-body">
-        <p class="hint">Tune Bluetooth/SCO audio, updates, or hot-patch WhatsApp Web selectors without a full software release.</p>
+        <p class="hint">Tune Grandstream HT801 v2 SIP/RTP settings, updates, or hot-patch WhatsApp Web selectors without a full software release.</p>
 
         <form id="advanced-config-form" class="stack-form">
           <div class="adv-grid">
-            <label>SCO Audio Codec
+            <label>RTP Audio Codec
               <select id="adv-codec">
-                <option value="auto" {{ "selected" if status.settings.sco_codec == "auto" else "" }}>Auto (mSBC 16 kHz Wideband with CVSD fallback - Recommended)</option>
-                <option value="msbc" {{ "selected" if status.settings.sco_codec == "msbc" else "" }}>mSBC (16 kHz Wideband only)</option>
-                <option value="cvsd" {{ "selected" if status.settings.sco_codec == "cvsd" else "" }}>CVSD (8 kHz Narrowband)</option>
+                <option value="auto" {{ "selected" if status.settings.rtp_codec == "auto" else "" }}>Auto (G.711 A-law / u-law matching HT801 v2 - Recommended)</option>
+                <option value="pcma" {{ "selected" if status.settings.rtp_codec == "pcma" else "" }}>PCMA (G.711 A-law, 8 kHz EU/IE)</option>
+                <option value="pcmu" {{ "selected" if status.settings.rtp_codec == "pcmu" else "" }}>PCMU (G.711 u-law, 8 kHz US)</option>
               </select>
             </label>
-            <label>Cell2Jack Name Prefix
-              <input type="text" id="adv-bt-prefix" value="{{ status.settings.device_name_prefix }}">
+            <label>Ethernet Interface
+              <input type="text" id="adv-ata-iface" value="{{ status.settings.ata_interface }}">
             </label>
-            <label>Pinned BT MAC (optional)
-              <input type="text" id="adv-bt-mac" placeholder="AA:BB:CC:DD:EE:FF" value="{{ status.settings.paired_address or '' }}">
+            <label>Pi Direct-Ethernet IP
+              <input type="text" id="adv-ata-ip" value="{{ status.settings.ata_server_ip }}">
             </label>
-            <label>Ring Cadence (sec)
-              <input type="number" step="0.5" min="1" max="15" id="adv-ring-cadence" value="{{ status.settings.ring_cadence_sec }}">
+            <label>SIP UDP Port
+              <input type="number" min="1024" max="65535" id="adv-sip-port" value="{{ status.settings.sip_port }}">
             </label>
-            <label>BT Reconnect Interval (sec)
-              <input type="number" step="1" min="2" max="60" id="adv-bt-reconnect" value="{{ status.settings.reconnect_interval_sec }}">
+            <label>SIP User / Auth ID
+              <input type="text" id="adv-sip-user" value="{{ status.settings.sip_user }}">
+            </label>
+            <label>SIP Auth Password (optional)
+              <input type="text" id="adv-sip-pass" placeholder="Leave blank for open local link" value="{{ status.settings.sip_password }}">
+            </label>
+            <label>HT801 v2 Dial Plan
+              <input type="text" id="adv-dial-plan" value="{{ status.settings.dial_plan }}">
+            </label>
+            <label>SIP Keepalive Interval (sec)
+              <input type="number" step="1" min="5" max="120" id="adv-options-interval" value="{{ status.settings.options_interval_sec }}">
             </label>
             <label>GitHub Releases Repo
               <input type="text" id="adv-github-repo" value="{{ status.settings.github_repo }}">
@@ -197,6 +217,7 @@
           </label>
           <div class="btn-row">
             <button type="submit" class="btn primary">Save Advanced Settings</button>
+            <a href="/provision/cfg.xml" class="btn">Download HT801 cfg.xml</a>
             <button type="button" id="btn-reload-wa" class="btn">Reload WhatsApp Tab</button>
             <button type="button" id="btn-clear-blocklist" class="btn">Clear Update Blocklist</button>
           </div>
@@ -209,10 +230,9 @@
         </form>
 
         <hr class="divider">
-        <h3>Paired Connections (Forget / Reset)</h3>
-        <p class="hint">Forget paired Bluetooth or saved Wi-Fi credentials to re-run first-time setup.</p>
-        <div id="adv-bt-paired-list" class="list"></div>
-        <div class="btn-row">
+        <h3>Network &amp; ATA Status</h3>
+        <div id="adv-ata-details" class="hint">Loading Grandstream HT801 v2 link details...</div>
+        <div class="btn-row" style="margin-top: 10px;">
           <button type="button" id="btn-forget-wifi" class="btn danger">Forget Wi-Fi &amp; Start Setup Hotspot</button>
         </div>
         <div id="adv-conn-msg" class="feedback"></div>

@@ -32,10 +32,10 @@ jobs:
       - name: Install ARM64 native build tools & TTS
         run: |
           sudo apt-get update
-          sudo apt-get install -y build-essential libbluetooth-dev libpulse-dev libsbc-dev espeak-ng
-      - name: Build ARM64 wp-sco-bridge & offline voice prompts
+          sudo apt-get install -y build-essential pkg-config libpulse-dev espeak-ng
+      - name: Build ARM64 wp-rtp-bridge & offline voice prompts
         run: |
-          make -C native/sco_bridge
+          make -C native/rtp_bridge
           python3 scripts/generate_prompts.py
       - name: Package versioned release tarball and SHA256SUMS
         run: |

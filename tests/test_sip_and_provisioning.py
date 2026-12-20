@@ -1,0 +1,455 @@
+"""Unit & wire-protocol tests for Grandstream HT801 v2 SIP/SDP/Digest & XML provisioning."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import re
+from pathlib import Path
+from xml.etree import ElementTree
+
+from whatsapp_phone.ata.interface import (
+    AnswerCommandEvent,
+    DialCommandEvent,
+    DtmfCommandEvent,
+    HandsetEvent,
+    HangupCommandEvent,
+)
+from whatsapp_phone.ata.provisioning import (
+    build_ht801_provisioning_xml,
+    read_dhcp_leases,
+    read_ethernet_carrier,
+)
+from whatsapp_phone.ata.sip_gateway import SIP_REALM, GrandstreamSIPGateway
+from whatsapp_phone.ata.sip_message import (
+    CODEC_PCMA,
+    CODEC_PCMU,
+    PT_PCMA,
+    PT_PCMU,
+    SipRequest,
+    SipResponse,
+    build_sdp,
+    parse_sdp,
+    parse_sip_message,
+    parse_uri_user,
+    select_codec,
+    verify_digest_auth,
+)
+from whatsapp_phone.config import ATAConfig, AudioConfig
+
+
+def _make_digest_header(
+    *,
+    username: str,
+    password: str,
+    realm: str,
+    nonce: str,
+    method: str,
+    uri: str,
+    nc: str = "00000001",
+    cnonce: str = "abcdef01",
+    qop: str = "auth",
+) -> str:
+    ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+    resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}".encode()).hexdigest()
+    return (
+        f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+        f'uri="{uri}", response="{resp}", algorithm=MD5, qop={qop}, nc={nc}, cnonce="{cnonce}"'
+    )
+
+
+def test_sip_parsing_url_decoding_and_sdp_negotiation() -> None:
+    raw = (
+        b"INVITE sip:*0%23@10.77.0.1 SIP/2.0\r\n"
+        b"Via: SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bK1234;rport\r\n"
+        b"From: <sip:1001@10.77.0.1>;tag=abc123\r\n"
+        b"To: <sip:*0%23@10.77.0.1>\r\n"
+        b"Call-ID: test-call-1@10.77.0.10\r\n"
+        b"CSeq: 10 INVITE\r\n"
+        b"Contact: <sip:1001@10.77.0.10:5060>\r\n"
+        b"Content-Type: application/sdp\r\n"
+        b"Content-Length: 141\r\n"
+        b"\r\n"
+        b"v=0\r\n"
+        b"o=1001 8000 8000 IN IP4 10.77.0.10\r\n"
+        b"s=SIP Call\r\n"
+        b"c=IN IP4 10.77.0.10\r\n"
+        b"t=0 0\r\n"
+        b"m=audio 5004 RTP/AVP 0 8 101\r\n"
+        b"a=rtpmap:101 telephone-event/8000\r\n"
+    )
+    msg = parse_sip_message(raw)
+    assert isinstance(msg, SipRequest)
+    assert msg.method == "INVITE"
+    assert parse_uri_user(msg.uri) == "*0#"
+    assert msg.cseq == (10, "INVITE")
+
+    sdp = parse_sdp(msg.body)
+    assert sdp is not None
+    assert sdp.ip == "10.77.0.10"
+    assert sdp.port == 5004
+    assert sdp.payload_types == (0, 8, 101)
+    assert sdp.dtmf_pt == 101
+
+    assert select_codec(sdp.payload_types, "auto") == (CODEC_PCMU, PT_PCMU)
+    assert select_codec(sdp.payload_types, "pcma") == (CODEC_PCMA, PT_PCMA)
+    assert select_codec(sdp.payload_types, "pcmu") == (CODEC_PCMU, PT_PCMU)
+
+
+def test_digest_auth_verification() -> None:
+    hdr = _make_digest_header(
+        username="1001",
+        password="secret-pw",
+        realm=SIP_REALM,
+        nonce="deadbeef",
+        method="REGISTER",
+        uri="sip:10.77.0.1",
+    )
+    assert (
+        verify_digest_auth(
+            hdr,
+            method="REGISTER",
+            expected_user="1001",
+            password="secret-pw",
+            realm=SIP_REALM,
+            valid_nonces={"deadbeef"},
+        )
+        is True
+    )
+    assert (
+        verify_digest_auth(
+            hdr,
+            method="REGISTER",
+            expected_user="1001",
+            password="wrong-pw",
+            realm=SIP_REALM,
+            valid_nonces={"deadbeef"},
+        )
+        is False
+    )
+
+
+def test_ht801_provisioning_xml_and_dhcp_lease_parsing(tmp_path: Path) -> None:
+    ata_cfg = ATAConfig(
+        server_ip="10.77.0.1",
+        sip_port=5060,
+        sip_user="1001",
+        sip_password="pw<1>&2",
+    )
+    audio_cfg = AudioConfig(rtp_codec="pcmu")
+    xml_text = build_ht801_provisioning_xml(ata_cfg, audio_cfg, mac="C0:74:AD:11:22:33")
+    root = ElementTree.fromstring(xml_text)
+    assert root.tag == "gs_provision"
+    assert root.findtext("mac") == "c074ad112233"
+    cfg_node = root.find("config")
+    assert cfg_node is not None
+    assert cfg_node.findtext("P271") == "1"
+    assert cfg_node.findtext("P47") == "10.77.0.1"
+    assert cfg_node.findtext("P35") == "1001"
+    assert cfg_node.findtext("P4060") == "1001"
+    assert cfg_node.findtext("P34") == "pw<1>&2"
+    assert cfg_node.findtext("P57") == "0"
+    assert cfg_node.findtext("P58") == "8"
+    assert cfg_node.findtext("P191") == "0"
+    assert "**x+" in (cfg_node.findtext("P4200") or "")
+
+    # DHCP leases file parsing
+    leases_path = tmp_path / "leases"
+    leases_path.write_text(
+        "1799999999 c0:74:ad:11:22:33 10.77.0.10 ht801 01:c0:74:ad:11:22:33\n",
+        encoding="utf-8",
+    )
+    leases = read_dhcp_leases(leases_path)
+    assert len(leases) == 1
+    assert leases[0].ip == "10.77.0.10"
+    assert leases[0].mac == "C0:74:AD:11:22:33"
+    assert leases[0].hostname == "ht801"
+
+    # Ethernet carrier reader
+    eth_dir = tmp_path / "eth0"
+    eth_dir.mkdir()
+    (eth_dir / "carrier").write_text("1\n", encoding="utf-8")
+    assert read_ethernet_carrier("eth0", sys_net_root=tmp_path) is True
+    (eth_dir / "carrier").write_text("0\n", encoding="utf-8")
+    assert read_ethernet_carrier("eth0", sys_net_root=tmp_path) is False
+
+
+class _InMemoryUdpTransport:
+    """In-memory DatagramTransport stub capturing exact SIP UDP bytes sent by the gateway."""
+
+    def __init__(self) -> None:
+        self.sent: list[tuple[bytes, tuple[str, int]]] = []
+        self.closed = False
+
+    def sendto(self, data: bytes, addr: tuple[str, int]) -> None:
+        self.sent.append((data, addr))
+
+    def close(self) -> None:
+        self.closed = True
+
+    def pop_msg(self) -> tuple[SipRequest | SipResponse, tuple[str, int]]:
+        assert self.sent, "Expected SIP datagram to be sent"
+        raw, addr = self.sent.pop(0)
+        msg = parse_sip_message(raw)
+        assert msg is not None
+        return msg, addr
+
+
+def test_sip_gateway_register_outgoing_incoming_and_cancel_flows() -> None:
+    async def _run() -> None:
+        ata_cfg = ATAConfig(
+            server_ip="10.77.0.1",
+            sip_bind_host="10.77.0.1",
+            sip_port=5060,
+            sip_user="1001",
+            sip_password="test-password",
+            options_interval_sec=60.0,
+        )
+        gw = GrandstreamSIPGateway(ata_cfg, AudioConfig(), enable_rtp_bridge=False)
+        tx = _InMemoryUdpTransport()
+        gw._transport = tx  # type: ignore[assignment]
+        events: list[HandsetEvent] = []
+
+        async def _on_event(ev: HandsetEvent) -> None:
+            events.append(ev)
+
+        gw.set_event_callback(_on_event)
+        ata_addr = ("10.77.0.10", 5060)
+
+        try:
+            # 1. REGISTER without auth -> 401 Unauthorized with Digest challenge
+            reg1 = SipRequest(
+                method="REGISTER",
+                uri="sip:10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKreg1;rport"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=ata1"),
+                    ("To", "<sip:1001@10.77.0.1>"),
+                    ("Call-ID", "reg-call-1@10.77.0.10"),
+                    ("CSeq", "1 REGISTER"),
+                    ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                    ("User-Agent", "Grandstream HT801 V2 1.0.5.7"),
+                    ("Expires", "120"),
+                ],
+            )
+            await gw._handle_datagram(reg1.to_bytes(), ata_addr)
+            r401, dest = tx.pop_msg()
+            assert dest == ata_addr
+            assert isinstance(r401, SipResponse)
+            assert r401.status_code == 401
+            www_auth = r401.get_header("www-authenticate") or ""
+            m_nonce = re.search(r'nonce="([^"]+)"', www_auth)
+            assert m_nonce is not None
+            nonce = m_nonce.group(1)
+
+            # 2. REGISTER with Digest Authorization -> 200 OK
+            auth_hdr = _make_digest_header(
+                username="1001",
+                password="test-password",
+                realm=SIP_REALM,
+                nonce=nonce,
+                method="REGISTER",
+                uri="sip:10.77.0.1:5060",
+            )
+            reg2 = SipRequest(
+                method="REGISTER",
+                uri="sip:10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKreg2;rport"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=ata1"),
+                    ("To", "<sip:1001@10.77.0.1>"),
+                    ("Call-ID", "reg-call-1@10.77.0.10"),
+                    ("CSeq", "2 REGISTER"),
+                    ("Authorization", auth_hdr),
+                    ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                    ("User-Agent", "Grandstream HT801 V2 1.0.5.7"),
+                    ("Expires", "120"),
+                ],
+            )
+            await gw._handle_datagram(reg2.to_bytes(), ata_addr)
+            r200, _ = tx.pop_msg()
+            assert isinstance(r200, SipResponse)
+            assert r200.status_code == 200
+            st = gw.status()
+            assert st.registered is True
+            assert st.connected is True
+            assert st.ata_ip == "10.77.0.10"
+            assert st.user_agent == "Grandstream HT801 V2 1.0.5.7"
+
+            # 3. Outgoing call from HT801 -> Pi (INVITE -> 100 -> 183 -> 200 -> INFO DTMF -> BYE)
+            ata_sdp = build_sdp(local_ip="10.77.0.10", local_port=5004, codecs=(CODEC_PCMA,))
+            inv = SipRequest(
+                method="INVITE",
+                uri="sip:1@10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKinv1;rport"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=out1"),
+                    ("To", "<sip:1@10.77.0.1>"),
+                    ("Call-ID", "out-call-1@10.77.0.10"),
+                    ("CSeq", "1 INVITE"),
+                    ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                    ("Content-Type", "application/sdp"),
+                ],
+                body=ata_sdp,
+            )
+            await gw._handle_datagram(inv.to_bytes(), ata_addr)
+            r100, _ = tx.pop_msg()
+            assert isinstance(r100, SipResponse)
+            assert r100.status_code == 100
+            assert events[-1] == DialCommandEvent(digits="1")
+
+            await gw.notify_outgoing_dialing("+353871112222")
+            r183, _ = tx.pop_msg()
+            assert isinstance(r183, SipResponse)
+            assert r183.status_code == 183
+            assert parse_sdp(r183.body) is not None
+
+            await gw.notify_call_active("+353871112222", incoming=False)
+            r200_inv, _ = tx.pop_msg()
+            assert isinstance(r200_inv, SipResponse)
+            assert r200_inv.status_code == 200
+
+            # ACK + SIP INFO DTMF + BYE from HT801
+            ack = SipRequest(
+                method="ACK",
+                uri="sip:1@10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKack1"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=out1"),
+                    ("To", r200_inv.to_header),
+                    ("Call-ID", "out-call-1@10.77.0.10"),
+                    ("CSeq", "1 ACK"),
+                ],
+            )
+            await gw._handle_datagram(ack.to_bytes(), ata_addr)
+
+            info = SipRequest(
+                method="INFO",
+                uri="sip:1@10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKinf1"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=out1"),
+                    ("To", r200_inv.to_header),
+                    ("Call-ID", "out-call-1@10.77.0.10"),
+                    ("CSeq", "2 INFO"),
+                    ("Content-Type", "application/dtmf-relay"),
+                ],
+                body="Signal=5\r\nDuration=160\r\n",
+            )
+            await gw._handle_datagram(info.to_bytes(), ata_addr)
+            r200_info, _ = tx.pop_msg()
+            assert isinstance(r200_info, SipResponse)
+            assert r200_info.status_code == 200
+            assert events[-1] == DtmfCommandEvent(tone="5")
+
+            bye = SipRequest(
+                method="BYE",
+                uri="sip:1@10.77.0.1:5060",
+                headers=[
+                    ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKbye1"),
+                    ("From", "<sip:1001@10.77.0.1>;tag=out1"),
+                    ("To", r200_inv.to_header),
+                    ("Call-ID", "out-call-1@10.77.0.10"),
+                    ("CSeq", "3 BYE"),
+                ],
+            )
+            await gw._handle_datagram(bye.to_bytes(), ata_addr)
+            r200_bye, _ = tx.pop_msg()
+            assert isinstance(r200_bye, SipResponse)
+            assert r200_bye.status_code == 200
+            assert events[-1] == HangupCommandEvent()
+
+            # 4. Incoming WhatsApp call (Pi -> HT801 INVITE -> 180 -> 200 -> ACK -> Pi BYE)
+            await gw.notify_incoming_ring("+353871112222", "Niklas")
+            in_inv, _ = tx.pop_msg()
+            assert isinstance(in_inv, SipRequest)
+            assert in_inv.method == "INVITE"
+            assert '"Niklas"' in in_inv.from_header
+            assert "+353871112222" in in_inv.from_header
+
+            ringing = SipResponse(
+                status_code=180,
+                reason="Ringing",
+                headers=[
+                    *[("Via", v) for v in in_inv.via_headers],
+                    ("From", in_inv.from_header),
+                    ("To", f"{in_inv.to_header};tag=ata-in1"),
+                    ("Call-ID", in_inv.call_id),
+                    ("CSeq", "1 INVITE"),
+                ],
+            )
+            await gw._handle_datagram(ringing.to_bytes(), ata_addr)
+
+            answer = SipResponse(
+                status_code=200,
+                reason="OK",
+                headers=[
+                    *[("Via", v) for v in in_inv.via_headers],
+                    ("From", in_inv.from_header),
+                    ("To", f"{in_inv.to_header};tag=ata-in1"),
+                    ("Call-ID", in_inv.call_id),
+                    ("CSeq", "1 INVITE"),
+                    ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                    ("Content-Type", "application/sdp"),
+                ],
+                body=ata_sdp,
+            )
+            await gw._handle_datagram(answer.to_bytes(), ata_addr)
+            pi_ack, _ = tx.pop_msg()
+            assert isinstance(pi_ack, SipRequest)
+            assert pi_ack.method == "ACK"
+            assert events[-1] == AnswerCommandEvent()
+
+            await gw.notify_call_ended()
+            pi_bye, _ = tx.pop_msg()
+            assert isinstance(pi_bye, SipRequest)
+            assert pi_bye.method == "BYE"
+
+            # 5. Incoming call cancelled before answer -> Pi sends CANCEL with matching Via branch
+            await gw.notify_incoming_ring("+353871112222", "Niklas")
+            in_inv2, _ = tx.pop_msg()
+            assert isinstance(in_inv2, SipRequest)
+            await gw.notify_call_ended()
+            pi_cancel, _ = tx.pop_msg()
+            assert isinstance(pi_cancel, SipRequest)
+            assert pi_cancel.method == "CANCEL"
+            assert pi_cancel.via_headers == in_inv2.via_headers
+        finally:
+            await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_default_open_local_link_accepts_any_user_without_password() -> None:
+    async def _run() -> None:
+        ata_cfg = ATAConfig()  # default: sip_password="" (open direct-Ethernet link)
+        assert ata_cfg.sip_password == ""
+        gw = GrandstreamSIPGateway(ata_cfg, AudioConfig(), enable_rtp_bridge=False)
+        tx = _InMemoryUdpTransport()
+        gw._transport = tx  # type: ignore[assignment]
+
+        reg = SipRequest(
+            method="REGISTER",
+            uri="sip:10.77.0.1:5060",
+            headers=[
+                ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKopen1;rport"),
+                ("From", "<sip:landline@10.77.0.1>;tag=open1"),
+                ("To", "<sip:landline@10.77.0.1>"),
+                ("Call-ID", "open-reg-1@10.77.0.10"),
+                ("CSeq", "1 REGISTER"),
+                ("Contact", "<sip:landline@10.77.0.10:5060>"),
+                ("Expires", "120"),
+            ],
+        )
+        await gw._handle_datagram(reg.to_bytes(), ("10.77.0.10", 5060))
+        resp, _ = tx.pop_msg()
+        assert isinstance(resp, SipResponse)
+        assert resp.status_code == 200
+        st = gw.status()
+        assert st.registered is True
+        assert st.sip_user == "landline"
+        assert st.ata_ip == "10.77.0.10"
+        await gw.stop()
+
+    asyncio.run(_run())

@@ -1,7 +1,8 @@
 """Central deterministic Call Orchestrator Finite State Machine.
 
-Single source of truth bridging HFP handset events, WhatsApp Web call events,
-service codes (*0#, **999#), offline voice prompts, and updater call-idle gating.
+Single source of truth bridging Grandstream HT801 v2 ATA events, WhatsApp Web
+call events, service codes (*0#, **999#), offline voice prompts, and updater
+call-idle gating.
 """
 
 from __future__ import annotations
@@ -12,18 +13,17 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from enum import StrEnum
 
-from whatsapp_phone.audio import PromptPlayer, StatusAnnouncement, VoicePrompt
-from whatsapp_phone.config import AppConfig
-from whatsapp_phone.hfp.at_parser import (
+from whatsapp_phone.ata.interface import (
     AnswerCommandEvent,
+    ATABackend,
     DialCommandEvent,
     DtmfCommandEvent,
+    HandsetEvent,
     HangupCommandEvent,
-    HFPEvent,
     RedialCommandEvent,
-    VolumeChangedEvent,
 )
-from whatsapp_phone.hfp.interface import HFPBackend
+from whatsapp_phone.audio import PromptPlayer, StatusAnnouncement, VoicePrompt
+from whatsapp_phone.config import AppConfig
 from whatsapp_phone.speed_dial import (
     DialKind,
     DialResolution,
@@ -80,14 +80,14 @@ WiFiSetupTrigger = Callable[[], Awaitable[None]]
 
 
 class CallOrchestrator:
-    """Coordinates HFP handset, WhatsApp Web controller, and offline voice prompts."""
+    """Coordinates Grandstream HT801 v2 ATA, WhatsApp Web controller, and voice prompts."""
 
     def __init__(
         self,
         *,
         config: AppConfig,
         speed_dial: SpeedDialStore,
-        hfp: HFPBackend,
+        ata: ATABackend,
         whatsapp: WhatsAppController,
         prompts: PromptPlayer,
         network_provider: NetworkProvider | None = None,
@@ -95,7 +95,7 @@ class CallOrchestrator:
     ) -> None:
         self.config = config
         self.speed_dial = speed_dial
-        self.hfp = hfp
+        self.ata = ata
         self.whatsapp = whatsapp
         self.prompts = prompts
         self._network_provider = network_provider or (
@@ -111,7 +111,7 @@ class CallOrchestrator:
         self._generation: int = 0
         self._lock = asyncio.Lock()
 
-        self.hfp.set_event_callback(self.handle_hfp_event)
+        self.ata.set_event_callback(self.handle_ata_event)
         self.whatsapp.set_event_callback(self.handle_whatsapp_event)
 
     def snapshot(self) -> CallSnapshot:
@@ -132,7 +132,7 @@ class CallOrchestrator:
     def is_busy_for_update(self) -> bool:
         return self._state != CallState.IDLE
 
-    async def handle_hfp_event(self, event: HFPEvent) -> None:
+    async def handle_ata_event(self, event: HandsetEvent) -> None:
         if isinstance(event, DialCommandEvent):
             await self._on_handset_dial(event.digits)
         elif isinstance(event, RedialCommandEvent):
@@ -141,8 +141,6 @@ class CallOrchestrator:
             await self._on_handset_answer()
         elif isinstance(event, HangupCommandEvent):
             await self._on_handset_hangup()
-        elif isinstance(event, VolumeChangedEvent):
-            await self._on_handset_volume(event)
         elif isinstance(event, DtmfCommandEvent):
             logger.debug("Handset DTMF during state=%s: %s", self._state, event.tone)
 
@@ -208,7 +206,7 @@ class CallOrchestrator:
             self._last_dialed = resolution
             self._muted = False
 
-        await self.hfp.notify_outgoing_dialing(resolution.e164)
+        await self.ata.notify_outgoing_dialing(resolution.e164)
 
         try:
             result = await self.whatsapp.place_voice_call(resolution.e164)
@@ -234,15 +232,15 @@ class CallOrchestrator:
 
             if result == CallAttemptResult.RINGING:
                 self._state = CallState.OUTGOING_RINGING
-                await self.hfp.notify_outgoing_alerting(resolution.e164)
+                await self.ata.notify_outgoing_alerting(resolution.e164)
                 return
 
             if result == CallAttemptResult.CONNECTED:
                 self._state = CallState.IN_CALL
-                await self.hfp.notify_call_active(resolution.e164, incoming=False)
+                await self.ata.notify_call_active(resolution.e164, incoming=False)
                 return
 
-            # Dial failed -> play friendly offline prompt before hanging up cleanly
+            # Dial failed -> answer SIP dialog and play friendly offline prompt before hangup
             self._state = CallState.PLAYING_PROMPT
 
         prompt_map = {
@@ -250,18 +248,19 @@ class CallOrchestrator:
             CallAttemptResult.NOT_LINKED: VoicePrompt.WHATSAPP_NOT_LINKED,
             CallAttemptResult.FAILED: VoicePrompt.CALL_FAILED,
         }
+        await self.ata.open_audio_for_prompt()
         await self._finish_prompt_and_end(my_gen, prompt_map[result])
 
     async def _on_handset_answer(self) -> None:
         async with self._lock:
             if self._state != CallState.INCOMING_RINGING:
-                logger.info("Ignoring ATA in state %s", self._state)
+                logger.info("Ignoring handset answer in state %s", self._state)
                 return
             my_gen = self._generation
             peer_number = self._peer_number or ""
 
-        logger.info("Handset off-hook (ATA) during incoming call; answering WhatsApp")
-        await self.hfp.stop_ringing()
+        logger.info("Handset off-hook during incoming call; answering WhatsApp")
+        await self.ata.stop_ringing()
         try:
             answered = await self.whatsapp.answer_incoming_call()
         except Exception:
@@ -274,10 +273,10 @@ class CallOrchestrator:
             if answered:
                 self._state = CallState.IN_CALL
                 self._muted = False
-                await self.hfp.notify_call_active(peer_number, incoming=True)
+                await self.ata.notify_call_active(peer_number, incoming=True)
             else:
                 self._reset_to_idle_locked()
-                await self.hfp.notify_call_ended()
+                await self.ata.notify_call_ended()
 
     async def _on_handset_hangup(self) -> None:
         async with self._lock:
@@ -286,7 +285,7 @@ class CallOrchestrator:
             self._reset_to_idle_locked()
 
         if prev_state != CallState.IDLE:
-            logger.info("Handset hangup (AT+CHUP) from state %s", prev_state)
+            logger.info("Handset hangup from state %s", prev_state)
         if prev_state == CallState.INCOMING_RINGING:
             await self.whatsapp.decline_incoming_call()
         elif prev_state in {
@@ -296,14 +295,7 @@ class CallOrchestrator:
         }:
             await self.whatsapp.end_call()
 
-        await self.hfp.notify_call_ended()
-
-    async def _on_handset_volume(self, event: VolumeChangedEvent) -> None:
-        normalized = round(event.hfp_level / 15.0, 3)
-        if event.kind == "speaker":
-            await self.prompts.set_speaker_volume(normalized)
-        elif event.kind == "mic":
-            await self.prompts.set_mic_gain(normalized)
+        await self.ata.notify_call_ended()
 
     async def _on_whatsapp_incoming(self, event: WhatsAppIncomingCallEvent) -> None:
         async with self._lock:
@@ -329,11 +321,11 @@ class CallOrchestrator:
             self._muted = False
 
         logger.info(
-            "Incoming WhatsApp call from %s (%s); ringing handset",
+            "Incoming WhatsApp call from %s (%s); ringing landline phone via HT801 v2",
             self._peer_name,
             self._peer_number,
         )
-        await self.hfp.notify_incoming_ring(self._peer_number or "", self._peer_name or "")
+        await self.ata.notify_incoming_ring(self._peer_number or "", self._peer_name or "")
 
     async def _on_whatsapp_connected(self) -> None:
         async with self._lock:
@@ -342,7 +334,7 @@ class CallOrchestrator:
             self._state = CallState.IN_CALL
             peer_number = self._peer_number or ""
 
-        await self.hfp.notify_call_active(peer_number, incoming=False)
+        await self.ata.notify_call_active(peer_number, incoming=False)
 
     async def _on_whatsapp_ended(self, reason: str) -> None:
         async with self._lock:
@@ -357,7 +349,7 @@ class CallOrchestrator:
             self._generation += 1
             self._reset_to_idle_locked()
 
-        await self.hfp.notify_call_ended()
+        await self.ata.notify_call_ended()
 
     async def _play_offline_prompt(self, prompt: VoicePrompt) -> None:
         async with self._lock:
@@ -367,7 +359,7 @@ class CallOrchestrator:
             my_gen = self._generation
             self._state = CallState.PLAYING_PROMPT
 
-        await self.hfp.open_sco_for_prompt()
+        await self.ata.open_audio_for_prompt()
         await self._finish_prompt_and_end(my_gen, prompt)
 
     async def _finish_prompt_and_end(self, expected_gen: int, prompt: VoicePrompt) -> None:
@@ -377,7 +369,7 @@ class CallOrchestrator:
             async with self._lock:
                 if expected_gen == self._generation:
                     self._reset_to_idle_locked()
-            await self.hfp.notify_call_ended()
+            await self.ata.notify_call_ended()
 
     async def _run_status_announcement(self) -> None:
         async with self._lock:
@@ -389,21 +381,21 @@ class CallOrchestrator:
 
         net = self._network_provider()
         wa_status = self.whatsapp.status()
-        handset_status = self.hfp.status()
+        handset_status = self.ata.status()
         announcement = StatusAnnouncement(
             wifi_connected=net.wifi_connected,
             ip_address=net.ip_address,
             whatsapp_linked=(wa_status.link_state == WhatsAppLinkState.LINKED),
             handset_connected=handset_status.connected,
         )
-        await self.hfp.open_sco_for_prompt()
+        await self.ata.open_audio_for_prompt()
         try:
             await self.prompts.speak_status(announcement)
         finally:
             async with self._lock:
                 if my_gen == self._generation:
                     self._reset_to_idle_locked()
-            await self.hfp.notify_call_ended()
+            await self.ata.notify_call_ended()
 
     async def _run_wifi_setup_service_code(self) -> None:
         async with self._lock:
@@ -415,7 +407,7 @@ class CallOrchestrator:
 
         if self._on_wifi_setup_requested is not None:
             await self._on_wifi_setup_requested()
-        await self.hfp.open_sco_for_prompt()
+        await self.ata.open_audio_for_prompt()
         await self._finish_prompt_and_end(my_gen, VoicePrompt.WIFI_SETUP_STARTED)
 
     def _reset_to_idle_locked(self) -> None:

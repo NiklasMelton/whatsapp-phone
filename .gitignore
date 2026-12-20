@@ -15,11 +15,10 @@ venv/
 htmlcov/
 
 # Native build artifacts
-native/sco_bridge/wp-sco-bridge
-native/sco_bridge/*.o
+native/rtp_bridge/wp-rtp-bridge
+native/rtp_bridge/*.o
 
 # Runtime / local dev state
 .local-state/
 *.log
 .DS_Store
-legacy/macos-prototype/wa-phone

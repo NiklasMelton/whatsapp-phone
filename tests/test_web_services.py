@@ -1,16 +1,15 @@
-"""Tests for Web UI AppServices, health API contract, diagnostics ZIP, and FastAPI routes."""
+"""Tests for Web UI AppServices, HT801 v2 provisioning routes, health API, and diagnostics ZIP."""
 
 from __future__ import annotations
 
-import asyncio
 import io
 import json
 import zipfile
 from pathlib import Path
 
+from whatsapp_phone.ata.mock_ata import MockATABackend
 from whatsapp_phone.audio import MockPromptPlayer
 from whatsapp_phone.config import ConfigStore
-from whatsapp_phone.hfp.mock_hfp import MockHFPBackend
 from whatsapp_phone.speed_dial import SpeedDialStore
 from whatsapp_phone.state_machine import CallOrchestrator, NetworkSnapshot
 from whatsapp_phone.web.app import AppServices, create_app
@@ -23,7 +22,7 @@ def _make_services(tmp_path: Path) -> AppServices:
     cfg = cfg_store.load()
     sd = SpeedDialStore(tmp_path)
     sd.upsert("1", "Niklas", "087 123 4567", default_country_code="+353")
-    hfp = MockHFPBackend(connected=True, auto_slc=True)
+    ata = MockATABackend(connected=True)
     wa = MockWhatsAppController(linked=False)
     prompts = MockPromptPlayer()
     wifi = MockWiFiManager(connected=True, ssid="EirFiber_5G", ip_address="192.168.1.42")
@@ -31,7 +30,7 @@ def _make_services(tmp_path: Path) -> AppServices:
     orch = CallOrchestrator(
         config=cfg,
         speed_dial=sd,
-        hfp=hfp,
+        ata=ata,
         whatsapp=wa,
         prompts=prompts,
         network_provider=lambda: NetworkSnapshot(
@@ -45,7 +44,7 @@ def _make_services(tmp_path: Path) -> AppServices:
         config_store=cfg_store,
         speed_dial=sd,
         orchestrator=orch,
-        hfp=hfp,
+        ata=ata,
         whatsapp=wa,
         prompts=prompts,
         wifi=wifi,
@@ -60,6 +59,8 @@ def test_health_status_and_sanitized_diagnostics_zip(tmp_path: Path) -> None:
     (secret_dir / "Cookies").write_text("TOP_SECRET_WHATSAPP_SESSION", encoding="utf-8")
 
     services = _make_services(tmp_path)
+    services.update_advanced_config({"sip_password": "SUPER_SECRET_SIP_PASS"})
+
     health = services.build_health_payload()
     assert health["ok"] is True
     assert health["call_state"] == "idle"
@@ -78,9 +79,9 @@ def test_health_status_and_sanitized_diagnostics_zip(tmp_path: Path) -> None:
             "recent_logs.txt",
         } <= names
         for name in names:
-            assert "TOP_SECRET_WHATSAPP_SESSION" not in zf.read(name).decode(
-                "utf-8", errors="ignore"
-            )
+            content = zf.read(name).decode("utf-8", errors="ignore")
+            assert "TOP_SECRET_WHATSAPP_SESSION" not in content
+            assert "SUPER_SECRET_SIP_PASS" not in content
         summary = json.loads(zf.read("speed_dial_summary.json").decode("utf-8"))
         assert summary["count"] == 1
         assert summary["keys"] == ["1"]
@@ -102,6 +103,26 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert client.get("/").status_code == 200
     assert client.get("/api/health").json()["ok"] is True
     assert client.get("/hotspot-detect.html", follow_redirects=False).status_code == 302
+
+    # Grandstream HT801 v2 auto-provisioning XML & ATA status
+    cfg_xml = client.get("/provision/cfg.xml")
+    assert cfg_xml.status_code == 200
+    assert "application/xml" in cfg_xml.headers["content-type"]
+    assert "<P47>10.77.0.1</P47>" in cfg_xml.text
+
+    cfg_mac = client.get("/provision/cfgc074ad112233.xml")
+    assert cfg_mac.status_code == 200
+    assert "<mac>c074ad112233</mac>" in cfg_mac.text
+
+    ata_st = client.get("/api/ata/status")
+    assert ata_st.status_code == 200
+    assert ata_st.json()["handset"]["registered"] is True
+    assert ata_st.json()["provisioning"]["server_ip"] == "10.77.0.1"
+
+    # Test ring
+    ring = client.post("/api/handset/test-ring")
+    assert ring.status_code == 200
+    assert ring.json()["ok"] is True
 
     # 8-char WhatsApp pairing code
     pair = client.post("/api/whatsapp/pair-code", json={"phone": "087 555 9999"})
@@ -126,40 +147,8 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert diag.status_code == 200
     assert diag.headers["content-type"] == "application/zip"
 
-    # Zero-SSH Bluetooth scan, pair, and forget
-    scan = client.post("/api/bluetooth/scan", json={"duration_sec": 2})
-    assert scan.status_code == 200
-    assert len(scan.json()["devices"]) >= 2
-    assert scan.json()["has_paired"] is True
-
-    pair_bt = client.post("/api/bluetooth/pair", json={"address": "AA:BB:CC:DD:EE:FF"})
-    assert pair_bt.status_code == 200
-    assert services.config_store.load().bluetooth.paired_address == "AA:BB:CC:DD:EE:FF"
-
-    forget_bt = client.delete("/api/bluetooth/AA:BB:CC:DD:EE:FF")
-    assert forget_bt.status_code == 200
-    assert services.config_store.load().bluetooth.paired_address is None
-
     # Forget Wi-Fi -> transitions cleanly to WhatsAppPhone-Setup AP
     forget_wifi = client.post("/api/wifi/forget")
     assert forget_wifi.status_code == 200
     assert forget_wifi.json()["wifi"]["ap_mode"] is True
     assert forget_wifi.json()["wifi"]["ssid"] == "WhatsAppPhone-Setup"
-
-
-def test_mock_hfp_bluetooth_pairing_lifecycle() -> None:
-    async def _run() -> None:
-        hfp = MockHFPBackend(connected=False, auto_slc=False)
-        found = await hfp.scan_bluetooth_devices(duration_sec=2.0)
-        assert any(d.address == "AA:BB:CC:DD:EE:FF" and d.is_cell2jack for d in found)
-
-        ok, msg = await hfp.pair_and_connect("AA:BB:CC:DD:EE:FF")
-        assert ok is True
-        assert "Cell2Jack" in msg
-        assert hfp.status().connected is True
-
-        ok_del, _ = await hfp.forget_device("AA:BB:CC:DD:EE:FF")
-        assert ok_del is True
-        assert hfp.status().connected is False
-
-    asyncio.run(_run())

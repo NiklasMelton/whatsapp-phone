@@ -1,4 +1,4 @@
-"""FastAPI passwordless local Admin Web UI, health API, and captive portal handler.
+"""FastAPI passwordless local Admin Web UI, HT801 v2 auto-provisioning, and health API.
 
 Zero external CDN dependencies so the entire UI renders cleanly offline while in
 WhatsAppPhone-Setup AP mode (192.168.4.1).
@@ -18,9 +18,10 @@ from pathlib import Path
 from typing import Any
 
 from whatsapp_phone import get_version
+from whatsapp_phone.ata.interface import ATABackend
+from whatsapp_phone.ata.provisioning import build_ht801_provisioning_xml
 from whatsapp_phone.audio import PromptPlayer
 from whatsapp_phone.config import AppConfig, ConfigStore, atomic_write_json
-from whatsapp_phone.hfp.interface import HFPBackend
 from whatsapp_phone.speed_dial import SpeedDialStore, normalize_phone_number
 from whatsapp_phone.state_machine import CallOrchestrator
 from whatsapp_phone.whatsapp.interface import WhatsAppController, WhatsAppLinkState
@@ -67,7 +68,7 @@ class AppServices:
     config_store: ConfigStore
     speed_dial: SpeedDialStore
     orchestrator: CallOrchestrator
-    hfp: HFPBackend
+    ata: ATABackend
     whatsapp: WhatsAppController
     prompts: PromptPlayer
     wifi: WiFiManager
@@ -81,7 +82,7 @@ class AppServices:
     def build_status_payload(self) -> dict[str, Any]:
         cfg = self.orchestrator.config
         call_snap = self.orchestrator.snapshot()
-        handset = self.hfp.status()
+        handset = self.ata.status()
         wa = self.whatsapp.status()
         wifi = self.wifi.cached_status()
         updater_state = self._read_updater_state()
@@ -111,15 +112,18 @@ class AppServices:
                 "default_country_code": cfg.default_country_code,
                 "speaker_volume": cfg.audio.speaker_volume,
                 "mic_gain": cfg.audio.mic_gain,
-                "sco_codec": cfg.audio.sco_codec,
+                "rtp_codec": cfg.audio.rtp_codec,
                 "github_repo": cfg.updater.github_repo,
                 "auto_update_enabled": cfg.updater.auto_update_enabled,
                 "auto_upgrade_chromium": cfg.updater.auto_upgrade_chromium,
                 "check_hour_local": cfg.updater.check_hour_local,
-                "device_name_prefix": cfg.bluetooth.device_name_prefix,
-                "paired_address": cfg.bluetooth.paired_address,
-                "ring_cadence_sec": cfg.bluetooth.ring_cadence_sec,
-                "reconnect_interval_sec": cfg.bluetooth.reconnect_interval_sec,
+                "ata_interface": cfg.ata.ethernet_interface,
+                "ata_server_ip": cfg.ata.server_ip,
+                "sip_port": cfg.ata.sip_port,
+                "sip_user": cfg.ata.sip_user,
+                "sip_password": cfg.ata.sip_password,
+                "dial_plan": cfg.ata.dial_plan,
+                "options_interval_sec": cfg.ata.options_interval_sec,
             },
             "updater": updater_state,
             "blocklist": self.read_blocklist(),
@@ -144,11 +148,16 @@ class AppServices:
     def build_diagnostics_zip(self) -> bytes:
         """Build a sanitized diagnostic ZIP bundle.
 
-        Strictly EXCLUDES chrome-profile (WhatsApp session/keys) and any Wi-Fi PSKs.
+        Strictly EXCLUDES chrome-profile (WhatsApp session/keys), Wi-Fi PSKs,
+        and SIP authentication passwords.
         """
         buf = io.BytesIO()
         status = self.build_status_payload()
+        if isinstance(status.get("settings"), dict):
+            status["settings"]["sip_password"] = "***"
         cfg = self.config_store.load().to_dict()
+        if isinstance(cfg.get("ata"), dict) and cfg["ata"].get("sip_password"):
+            cfg["ata"]["sip_password"] = "***"
         entries = self.speed_dial.list_entries()
 
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -167,6 +176,10 @@ class AppServices:
 
         return buf.getvalue()
 
+    def build_provisioning_xml(self, *, mac: str | None = None) -> str:
+        cfg = self.config_store.load()
+        return build_ht801_provisioning_xml(cfg.ata, cfg.audio, mac=mac)
+
     def _read_updater_state(self) -> dict[str, Any]:
         path = self.state_dir / "updater_state.json"
         if not path.is_file():
@@ -179,10 +192,10 @@ class AppServices:
 
     def save_config(self, cfg: AppConfig) -> None:
         self.orchestrator.config = cfg
-        if hasattr(self.hfp, "audio_config"):
-            self.hfp.audio_config = cfg.audio
-        if hasattr(self.hfp, "bt_config"):
-            self.hfp.bt_config = cfg.bluetooth
+        if hasattr(self.ata, "audio_config"):
+            self.ata.audio_config = cfg.audio
+        if hasattr(self.ata, "ata_config"):
+            self.ata.ata_config = cfg.ata
         self.config_store.save(cfg)
 
     def trigger_system_action(self, action: str) -> None:
@@ -207,23 +220,38 @@ class AppServices:
 
     def update_advanced_config(self, updates: dict[str, Any]) -> AppConfig:
         cfg = self.config_store.load()
-        if "sco_codec" in updates:
-            codec = str(updates["sco_codec"]).strip().lower()
-            if codec not in {"auto", "msbc", "cvsd"}:
-                raise ValueError("sco_codec must be one of: auto, msbc, cvsd")
-            cfg.audio.sco_codec = codec
-        if "device_name_prefix" in updates:
-            prefix = str(updates["device_name_prefix"]).strip()
-            if prefix:
-                cfg.bluetooth.device_name_prefix = prefix
-        if "paired_address" in updates:
-            addr = str(updates["paired_address"] or "").strip().upper()
-            cfg.bluetooth.paired_address = addr or None
-        if "ring_cadence_sec" in updates:
-            cfg.bluetooth.ring_cadence_sec = max(1.0, min(15.0, float(updates["ring_cadence_sec"])))
-        if "reconnect_interval_sec" in updates:
-            cfg.bluetooth.reconnect_interval_sec = max(
-                2.0, min(60.0, float(updates["reconnect_interval_sec"]))
+        if "rtp_codec" in updates:
+            codec = str(updates["rtp_codec"]).strip().lower()
+            if codec not in {"auto", "pcma", "pcmu"}:
+                raise ValueError("rtp_codec must be one of: auto, pcma, pcmu")
+            cfg.audio.rtp_codec = codec
+        if "ata_interface" in updates:
+            iface = str(updates["ata_interface"]).strip()
+            if iface:
+                cfg.ata.ethernet_interface = iface
+        if "ata_server_ip" in updates:
+            ip = str(updates["ata_server_ip"]).strip()
+            if ip:
+                cfg.ata.server_ip = ip
+        if "sip_port" in updates:
+            port = int(updates["sip_port"])
+            if not (1024 <= port <= 65535):
+                raise ValueError("sip_port must be between 1024 and 65535")
+            cfg.ata.sip_port = port
+        if "sip_user" in updates:
+            user = str(updates["sip_user"]).strip()
+            if not user:
+                raise ValueError("sip_user cannot be empty")
+            cfg.ata.sip_user = user
+        if "sip_password" in updates:
+            cfg.ata.sip_password = str(updates["sip_password"])
+        if "dial_plan" in updates:
+            dp = str(updates["dial_plan"]).strip()
+            if dp:
+                cfg.ata.dial_plan = dp
+        if "options_interval_sec" in updates:
+            cfg.ata.options_interval_sec = max(
+                5.0, min(120.0, float(updates["options_interval_sec"]))
             )
         if "github_repo" in updates:
             repo = str(updates["github_repo"]).strip()
@@ -304,6 +332,25 @@ def create_app(services: AppServices) -> Any:
         target = f"http://{wifi.ip_address or '192.168.4.1'}/"
         return RedirectResponse(url=target, status_code=302)
 
+    # --- Grandstream HT801 v2 HTTP Auto-Provisioning (DHCP Option 66 / 160) ---
+    @app.get("/provision/cfg.xml")
+    async def provision_ht801_generic() -> Response:
+        xml_body = services.build_provisioning_xml()
+        return Response(
+            content=xml_body,
+            media_type="application/xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/provision/cfg{mac}.xml")
+    async def provision_ht801_mac(mac: str) -> Response:
+        xml_body = services.build_provisioning_xml(mac=mac)
+        return Response(
+            content=xml_body,
+            media_type="application/xml",
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
         return templates.TemplateResponse(
@@ -322,7 +369,24 @@ def create_app(services: AppServices) -> Any:
     @app.get("/api/status")
     async def api_status() -> dict[str, Any]:
         await services.wifi.refresh_status()
+        await services.ata.refresh_link_status()
         return services.build_status_payload()
+
+    @app.get("/api/ata/status")
+    async def api_ata_status() -> dict[str, Any]:
+        handset = await services.ata.refresh_link_status()
+        cfg = services.config_store.load()
+        return {
+            "handset": asdict(handset),
+            "provisioning": {
+                "server_ip": cfg.ata.server_ip,
+                "sip_port": cfg.ata.sip_port,
+                "sip_user": cfg.ata.sip_user,
+                "sip_password": cfg.ata.sip_password,
+                "dial_plan": cfg.ata.dial_plan,
+                "config_url": f"http://{cfg.ata.server_ip}/provision/cfg.xml",
+            },
+        }
 
     # --- WhatsApp Linking (8-char code & QR) ---
     @app.post("/api/whatsapp/pair-code")
@@ -412,54 +476,13 @@ def create_app(services: AppServices) -> Any:
     async def api_test_ring() -> dict[str, Any]:
         if services.orchestrator.is_busy_for_update:
             raise HTTPException(status_code=409, detail="Cannot test ring while a call is active.")
-        asyncio.create_task(services.hfp.test_ring(duration_sec=4.0))
-        return {"ok": True, "message": "Ringing handset for 4 seconds."}
-
-    # --- Zero-SSH Bluetooth Pairing (Cell2Jack) ---
-    @app.get("/api/bluetooth/devices")
-    async def api_bt_list() -> dict[str, Any]:
-        devices = await services.hfp.list_bluetooth_devices()
-        return {
-            "devices": [asdict(d) for d in devices],
-            "has_paired": any(d.paired for d in devices),
-        }
-
-    @app.post("/api/bluetooth/scan")
-    async def api_bt_scan(payload: dict[str, Any] | None = None) -> dict[str, Any]:
-        duration = 8.0
-        if isinstance(payload, dict) and "duration_sec" in payload:
-            duration = max(2.0, min(15.0, float(payload["duration_sec"])))
-        devices = await services.hfp.scan_bluetooth_devices(duration_sec=duration)
-        return {
-            "devices": [asdict(d) for d in devices],
-            "has_paired": any(d.paired for d in devices),
-        }
-
-    @app.post("/api/bluetooth/pair")
-    async def api_bt_pair(payload: dict[str, Any]) -> dict[str, Any]:
-        address = str(payload.get("address", "")).strip().upper()
-        if not address:
-            raise HTTPException(status_code=400, detail="Missing Bluetooth MAC address.")
-        ok, message = await services.hfp.pair_and_connect(address)
-        if not ok:
-            raise HTTPException(status_code=502, detail=message)
-        # Persist paired MAC so Cell2Jack auto-reconnects after reboots
-        cfg = services.config_store.load()
-        cfg.bluetooth.paired_address = address
-        services.save_config(cfg)
-        return {"ok": True, "address": address, "message": message}
-
-    @app.delete("/api/bluetooth/{address}")
-    async def api_bt_forget(address: str) -> dict[str, Any]:
-        target = address.strip().upper()
-        ok, message = await services.hfp.forget_device(target)
-        if not ok:
-            raise HTTPException(status_code=404, detail=message)
-        cfg = services.config_store.load()
-        if cfg.bluetooth.paired_address == target:
-            cfg.bluetooth.paired_address = None
-            services.save_config(cfg)
-        return {"ok": True, "address": target, "message": message}
+        if not services.ata.status().registered:
+            raise HTTPException(
+                status_code=503,
+                detail="Grandstream HT801 v2 is not registered yet. Check the Ethernet cable.",
+            )
+        asyncio.create_task(services.ata.test_ring(duration_sec=4.0))
+        return {"ok": True, "message": "Ringing landline phone for 4 seconds."}
 
     # --- Wi-Fi Setup ---
     @app.get("/api/wifi/scan")

@@ -1,14 +1,14 @@
 [Unit]
-Description=WhatsApp Phone Core Daemon (HFP AG + WhatsApp CDP + Local Web UI)
-After=whatsapp-phone-audio.service bluetooth.service network.target whatsapp-phone-browser.service
+Description=WhatsApp Phone Core Daemon (HT801 v2 SIP/RTP + WhatsApp CDP + Local Web UI)
+After=whatsapp-phone-audio.service whatsapp-phone-ata-dhcp.service network.target whatsapp-phone-browser.service
 Requires=whatsapp-phone-audio.service
-Wants=bluetooth.service whatsapp-phone-browser.service
+Wants=whatsapp-phone-ata-dhcp.service whatsapp-phone-browser.service
 
 [Service]
 Type=simple
 User=whatsapp-phone
 Group=whatsapp-phone
-SupplementaryGroups=bluetooth audio
+SupplementaryGroups=audio
 WorkingDirectory=/opt/whatsapp-phone/current
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

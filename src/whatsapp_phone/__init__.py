@@ -1,4 +1,4 @@
-"""whatsapp-phone: Turnkey Raspberry Pi 4 + Cell2Jack WhatsApp Voice Phone."""
+"""whatsapp-phone: Turnkey Raspberry Pi 4 + Grandstream HT801 v2 WhatsApp Voice Phone."""
 
 from __future__ import annotations
 

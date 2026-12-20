@@ -65,7 +65,7 @@ def normalize_phone_number(raw: str, default_country_code: str = "+353") -> str 
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
 
     cleaned = raw.strip()
-    # Cell2Jack / handsets may append ';' or '#' as a send terminator
+    # Handsets / ATAs may append ';' or '#' as a send terminator
     cleaned = cleaned.rstrip(";#").strip()
     if not cleaned:
         return None
@@ -188,7 +188,7 @@ def resolve_dial_input(
     speed_dial: SpeedDialStore,
     default_country_code: str = "+353",
 ) -> DialResolution:
-    """Resolve raw digits dialed from the handset (via ATD<digits>;).
+    """Resolve raw digits dialed from the landline handset (via SIP INVITE).
 
     Priority order:
       1. Special service codes (*0#, **999#)
