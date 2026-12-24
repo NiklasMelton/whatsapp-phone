@@ -385,6 +385,7 @@
           sip_password: $("adv-sip-pass").value,
           dial_plan: $("adv-dial-plan").value,
           no_key_timeout_sec: Number($("adv-no-key-timeout").value),
+          smart_us_uk_ie_dialing: $("adv-smart-us-uk-ie").checked,
           options_interval_sec: Number($("adv-options-interval").value),
           github_repo: $("adv-github-repo").value,
           check_hour_local: Number($("adv-check-hour").value),

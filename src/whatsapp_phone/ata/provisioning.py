@@ -18,14 +18,15 @@ def build_effective_dial_plan(
     dial_plan: str,
     *,
     default_country_code: str = "+353",
+    smart_us_uk_ie_dialing: bool = True,
 ) -> str:
     """Resolve the Grandstream HT801 v2 dial plan string (`P4200`).
 
     When configured as ``"auto"`` (or the legacy generic wildcard default), builds a
-    country-aware dial plan with fixed-length national rules so standard phone numbers
-    and service codes (*0, **999) fire SIP INVITE immediately (0s wait) instead of
-    sitting on the inter-digit timeout, while still permitting 1-4 digit speed dials
-    and variable-length international numbers.
+    fixed-length-aware dial plan so standard phone numbers and service codes (*0, **999)
+    fire SIP INVITE immediately (0s wait) instead of sitting on the inter-digit timeout,
+    while `x+` at the far right allows speed dials and variable-length numbers to wait
+    safely for `P85` (rotary-friendly).
     """
     cleaned = dial_plan.strip()
     if (
@@ -34,6 +35,19 @@ def build_effective_dial_plan(
         and cleaned != LEGACY_DEFAULT_ATA_DIAL_PLAN
     ):
         return cleaned
+
+    if smart_us_uk_ie_dialing:
+        # Unified US (+1) / UK (+44) / Ireland (+353) instant dialing without country/exit codes:
+        # - US/CA 10-digit ([2-9]xxxxxxxxx) & 11-digit (1[2-9]xxxxxxxxx) -> 0s
+        # - Irish mobiles 10-digit (08[35679]xxxxxxx) -> 0s
+        # - UK mobiles (07xxxxxxxxx) & 11-digit landlines (02/03/01[2-9]) -> 0s
+        # - Irish landlines (01/02x/04x-09x, 8-10d), UK 011x, international (00/011), speed dial
+        #   wait for P85 (4s) via 011x+ / 0[1-79]x+ / 00x+ / x+.
+        return (
+            "{ [2-9]xxxxxxxxx | 1[2-9]xxxxxxxxx | 08[35679]xxxxxxx "
+            "| 07xxxxxxxxx | 02xxxxxxxxx | 03xxxxxxxxx | 01[2-9]xxxxxxxx "
+            "| 011x+ | 0[1-79]x+ | 00x+ | *0 | **999 | x+ }"
+        )
 
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
     if cc_digits == "1":
@@ -82,6 +96,7 @@ def build_ht801_provisioning_xml(
     effective_dial_plan = build_effective_dial_plan(
         ata_config.dial_plan,
         default_country_code=default_country_code,
+        smart_us_uk_ie_dialing=ata_config.smart_us_uk_ie_dialing,
     )
     dial_plan = escape(effective_dial_plan)
     no_key_timeout = max(1, min(15, int(ata_config.no_key_timeout_sec)))

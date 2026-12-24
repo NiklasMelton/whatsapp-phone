@@ -163,13 +163,15 @@ def test_ht801_provisioning_xml_and_dhcp_lease_parsing(tmp_path: Path) -> None:
     assert cfg_node.findtext("P4428") == "1"
     p4200_ie = cfg_node.findtext("P4200") or ""
     assert "08[35679]xxxxxxx" in p4200_ie
+    assert "07xxxxxxxxx" in p4200_ie
+    assert "[2-9]xxxxxxxxx" in p4200_ie
+    assert "01[2-9]xxxxxxxx" in p4200_ie
     assert "**999" in p4200_ie
     assert "| x |" not in p4200_ie
 
-    # NANP (+1) auto dial plan enables 0s immediate send for 10/11-digit numbers
-    # without any single-digit 'x' rule that would fire prematurely on digit 1
+    # Disabling smart_us_uk_ie_dialing reverts to single-country dial plan
     xml_us = build_ht801_provisioning_xml(
-        ATAConfig(no_key_timeout_sec=4),
+        ATAConfig(no_key_timeout_sec=4, smart_us_uk_ie_dialing=False),
         audio_cfg,
         default_country_code="+1",
     )
@@ -179,15 +181,23 @@ def test_ht801_provisioning_xml_and_dhcp_lease_parsing(tmp_path: Path) -> None:
     p4200_us = cfg_us.findtext("P4200") or ""
     assert "[2-9]xxxxxxxxx" in p4200_us
     assert "1[2-9]xxxxxxxxx" in p4200_us
+    assert "07xxxxxxxxx" not in p4200_us
     assert "011x+" in p4200_us
     assert "| x |" not in p4200_us
     assert "x+" in p4200_us
 
     # Other countries, legacy default migration, and custom overrides
-    assert "07xxxxxxxxx" in build_effective_dial_plan("auto", default_country_code="+44")
-    assert "x+" in build_effective_dial_plan("auto", default_country_code="+49")
+    assert "07xxxxxxxxx" in build_effective_dial_plan(
+        "auto", default_country_code="+44", smart_us_uk_ie_dialing=False
+    )
+    assert "07xxxxxxxxx" not in build_effective_dial_plan(
+        "auto", default_country_code="+49", smart_us_uk_ie_dialing=False
+    )
+    assert "x+" in build_effective_dial_plan(
+        "auto", default_country_code="+49", smart_us_uk_ie_dialing=False
+    )
     assert "[2-9]xxxxxxxxx" in build_effective_dial_plan(
-        "{ x+ | *x+ | **x+ | *xx*x+ }", default_country_code="+1"
+        "{ x+ | *x+ | **x+ | *xx*x+ }", default_country_code="+1", smart_us_uk_ie_dialing=False
     )
     assert build_effective_dial_plan("{ 911 | x+ }", default_country_code="+1") == "{ 911 | x+ }"
 

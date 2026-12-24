@@ -93,6 +93,7 @@ class ATAConfig:
     dhcp_lease_file: str = "/run/whatsapp-phone-ata-dhcp/leases"
     dial_plan: str = DEFAULT_ATA_DIAL_PLAN
     no_key_timeout_sec: int = 4
+    smart_us_uk_ie_dialing: bool = True
 
 
 @dataclass(slots=True)
@@ -172,6 +173,7 @@ class AppConfig:
                 ),
                 dial_plan=_migrate_dial_plan(str(ata_raw.get("dial_plan", DEFAULT_ATA_DIAL_PLAN))),
                 no_key_timeout_sec=max(1, min(15, int(ata_raw.get("no_key_timeout_sec", 4)))),
+                smart_us_uk_ie_dialing=bool(ata_raw.get("smart_us_uk_ie_dialing", True)),
             ),
             wifi=WiFiConfig(
                 ap_ssid=str(wifi_raw.get("ap_ssid", "WhatsAppPhone-Setup")),

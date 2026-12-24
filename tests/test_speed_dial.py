@@ -41,6 +41,42 @@ def test_normalize_phone_number(raw: str, default_cc: str, expected: str | None)
     assert normalize_phone_number(raw, default_country_code=default_cc) == expected
 
 
+@pytest.mark.parametrize(
+    ("raw", "default_cc", "expected"),
+    [
+        # USA / Canada without country or exit code (works even when default_cc is +353)
+        ("816 695 0982", "+353", "+18166950982"),
+        ("1 816 695 0982", "+353", "+18166950982"),
+        ("8166950982", "+44", "+18166950982"),
+        # Ireland mobile & landline without country or exit code (even when default_cc is +1)
+        ("087 123 4567", "+1", "+353871234567"),
+        ("0861234567", "+44", "+353861234567"),
+        ("01 234 5678", "+1", "+35312345678"),
+        ("021 412 3456", "+1", "+353214123456"),
+        ("074 912 3456", "+1", "+353749123456"),
+        ("091 567 890", "+1", "+35391567890"),
+        # UK mobile & landline without country or exit code (even when default_cc is +1 or +353)
+        ("07911 123456", "+1", "+447911123456"),
+        ("07911 123456", "+353", "+447911123456"),
+        ("020 7946 0000", "+353", "+442079460000"),
+        ("028 9012 3456", "+353", "+442890123456"),
+        ("0121 496 0000", "+1", "+441214960000"),
+        ("0300 123 4567", "+1", "+443001234567"),
+        ("0113 496 0000", "+1", "+441134960000"),
+        # Regular international exit codes (00 and 011) still work for any country
+        ("0033 6 12 34 56 78", "+353", "+33612345678"),
+        ("011 49 30 12345678", "+353", "+493012345678"),
+        ("001 816 695 0982", "+353", "+18166950982"),
+        ("011 353 87 123 4567", "+1", "+353871234567"),
+    ],
+)
+def test_smart_us_uk_ie_normalization(raw: str, default_cc: str, expected: str) -> None:
+    assert (
+        normalize_phone_number(raw, default_country_code=default_cc, smart_us_uk_ie=True)
+        == expected
+    )
+
+
 def test_speed_dial_crud_and_resolution(tmp_path: Path) -> None:
     store = SpeedDialStore(tmp_path)
     entry = store.upsert("1", "Niklas", "087 555 1234", default_country_code="+353")

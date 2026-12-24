@@ -128,9 +128,12 @@ class AppServices:
                 "sip_password": cfg.ata.sip_password,
                 "dial_plan": cfg.ata.dial_plan,
                 "effective_dial_plan": build_effective_dial_plan(
-                    cfg.ata.dial_plan, default_country_code=cfg.default_country_code
+                    cfg.ata.dial_plan,
+                    default_country_code=cfg.default_country_code,
+                    smart_us_uk_ie_dialing=cfg.ata.smart_us_uk_ie_dialing,
                 ),
                 "no_key_timeout_sec": cfg.ata.no_key_timeout_sec,
+                "smart_us_uk_ie_dialing": cfg.ata.smart_us_uk_ie_dialing,
                 "ata_config_in_sync": not self.ata_needs_reprovision(),
                 "options_interval_sec": cfg.ata.options_interval_sec,
             },
@@ -315,6 +318,8 @@ class AppServices:
                 cfg.ata.dial_plan = dp
         if "no_key_timeout_sec" in updates:
             cfg.ata.no_key_timeout_sec = max(1, min(15, int(updates["no_key_timeout_sec"])))
+        if "smart_us_uk_ie_dialing" in updates:
+            cfg.ata.smart_us_uk_ie_dialing = bool(updates["smart_us_uk_ie_dialing"])
         if "options_interval_sec" in updates:
             cfg.ata.options_interval_sec = max(
                 5.0, min(120.0, float(updates["options_interval_sec"]))
@@ -457,9 +462,12 @@ def create_app(services: AppServices) -> Any:
                 "sip_password": cfg.ata.sip_password,
                 "dial_plan": cfg.ata.dial_plan,
                 "effective_dial_plan": build_effective_dial_plan(
-                    cfg.ata.dial_plan, default_country_code=cfg.default_country_code
+                    cfg.ata.dial_plan,
+                    default_country_code=cfg.default_country_code,
+                    smart_us_uk_ie_dialing=cfg.ata.smart_us_uk_ie_dialing,
                 ),
                 "no_key_timeout_sec": cfg.ata.no_key_timeout_sec,
+                "smart_us_uk_ie_dialing": cfg.ata.smart_us_uk_ie_dialing,
                 "config_in_sync": not services.ata_needs_reprovision(),
                 "config_url": f"http://{cfg.ata.server_ip}/provision/cfg.xml",
             },
@@ -505,7 +513,9 @@ def create_app(services: AppServices) -> Any:
     async def api_whatsapp_pair_code(payload: dict[str, Any]) -> dict[str, Any]:
         raw_phone = str(payload.get("phone", "")).strip()
         e164 = normalize_phone_number(
-            raw_phone, default_country_code=services.orchestrator.config.default_country_code
+            raw_phone,
+            default_country_code=services.orchestrator.config.default_country_code,
+            smart_us_uk_ie=services.orchestrator.config.ata.smart_us_uk_ie_dialing,
         )
         if not e164:
             raise HTTPException(
@@ -545,6 +555,7 @@ def create_app(services: AppServices) -> Any:
                 name,
                 phone,
                 default_country_code=services.orchestrator.config.default_country_code,
+                smart_us_uk_ie=services.orchestrator.config.ata.smart_us_uk_ie_dialing,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

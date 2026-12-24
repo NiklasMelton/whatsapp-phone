@@ -52,15 +52,25 @@ _SERVICE_CODES: dict[str, DialKind] = {
 }
 
 
-def normalize_phone_number(raw: str, default_country_code: str = "+353") -> str | None:
+def normalize_phone_number(
+    raw: str,
+    default_country_code: str = "+353",
+    *,
+    smart_us_uk_ie: bool = False,
+) -> str | None:
     """Normalize a dialed or entered phone number into strict E.164 (+<7..15 digits>).
 
-    Handles Irish (+353) and European conventions cleanly:
+    Handles standard national/international conventions cleanly:
       - Leading '+' kept as-is: "+353 87 123 4567" -> "+353871234567"
       - Leading '00' international exit code: "0044 7911 123456" -> "+447911123456"
-      - Leading '011' when default country code is +1: "011353..." -> "+353..."
-      - Leading national trunk '0' (e.g. Irish 087..., 01..., 021...): strips '0' and prepends CC
-      - Bare local number (7..11 digits): prepends default country code
+      - Leading '011' when default country code is +1 (or smart_us_uk_ie is enabled)
+      - When ``smart_us_uk_ie=True``, also distinguishes US (+1), UK (+44), and Ireland (+353)
+        local formats without needing country or exit codes:
+          * US/CA: 10 digits starting 2-9 or 11 digits starting 1[2-9] -> +1...
+          * Ireland mobile: 10 digits starting 08[35679] -> +353...
+          * UK mobile & landline: 11 digits starting 01/02/03/07 (and 10-digit 01) -> +44...
+          * Ireland landline: 8-10 digits starting 0 (e.g. 01 9d, 021/071/074/091) -> +353...
+      - Otherwise uses ``default_country_code`` for national trunk '0' or bare local numbers.
     """
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
 
@@ -83,8 +93,33 @@ def normalize_phone_number(raw: str, default_country_code: str = "+353") -> str 
         candidate = digits
     elif digits.startswith("00") and len(digits) > 4:
         candidate = digits[2:]
-    elif cc_digits == "1" and digits.startswith("011") and len(digits) > 6:
+    elif (
+        smart_us_uk_ie
+        and digits.startswith("011")
+        and len(digits) == 11
+        and digits[3] in "345678"
+    ):
+        # UK 011x cities (Leeds 0113 .. Reading 0118) are 11 digits
+        candidate = "44" + digits[1:]
+    elif (cc_digits == "1" or smart_us_uk_ie) and digits.startswith("011") and len(digits) > 6:
         candidate = digits[3:]
+    elif smart_us_uk_ie and len(digits) == 10 and digits[0] in "23456789":
+        candidate = "1" + digits
+    elif smart_us_uk_ie and len(digits) == 11 and digits[0] == "1" and digits[1] in "23456789":
+        candidate = digits
+    elif (
+        smart_us_uk_ie
+        and len(digits) == 10
+        and digits.startswith("08")
+        and digits[2] in "35679"
+    ):
+        candidate = "353" + digits[1:]
+    elif smart_us_uk_ie and len(digits) == 11 and digits[:2] in {"01", "02", "03", "07"}:
+        candidate = "44" + digits[1:]
+    elif smart_us_uk_ie and len(digits) == 10 and digits.startswith("01"):
+        candidate = "44" + digits[1:]
+    elif smart_us_uk_ie and digits.startswith("0") and 8 <= len(digits) <= 10:
+        candidate = "353" + digits.lstrip("0")
     elif digits.startswith("0") and len(digits) >= 7:
         # Strip national trunk prefix '0' (e.g. Irish 0871234567 -> 353871234567)
         candidate = cc_digits + digits.lstrip("0")
@@ -140,11 +175,17 @@ class SpeedDialStore:
         name: str,
         phone: str,
         default_country_code: str = "+353",
+        *,
+        smart_us_uk_ie: bool = False,
     ) -> SpeedDialEntry:
         clean_key = re.sub(r"\D", "", key.strip())
         if not clean_key or len(clean_key) > 4:
             raise ValueError("Speed dial key must be 1 to 4 digits (e.g. '1' or '12').")
-        normalized = normalize_phone_number(phone, default_country_code=default_country_code)
+        normalized = normalize_phone_number(
+            phone,
+            default_country_code=default_country_code,
+            smart_us_uk_ie=smart_us_uk_ie,
+        )
         if not normalized:
             raise ValueError(f"Invalid phone number: {phone!r}")
         clean_name = name.strip() or normalized
@@ -172,9 +213,17 @@ class SpeedDialStore:
         return None
 
     def lookup_name_by_phone(
-        self, phone: str, default_country_code: str = "+353"
+        self,
+        phone: str,
+        default_country_code: str = "+353",
+        *,
+        smart_us_uk_ie: bool = False,
     ) -> str | None:
-        normalized = normalize_phone_number(phone, default_country_code=default_country_code)
+        normalized = normalize_phone_number(
+            phone,
+            default_country_code=default_country_code,
+            smart_us_uk_ie=smart_us_uk_ie,
+        )
         if not normalized:
             return None
         for entry in self.list_entries():
@@ -187,13 +236,15 @@ def resolve_dial_input(
     raw_digits: str,
     speed_dial: SpeedDialStore,
     default_country_code: str = "+353",
+    *,
+    smart_us_uk_ie: bool = False,
 ) -> DialResolution:
     """Resolve raw digits dialed from the landline handset (via SIP INVITE).
 
     Priority order:
       1. Special service codes (*0#, **999#)
       2. Exact speed dial key match (with optional trailing '#')
-      3. Standard E.164 phone normalization using default_country_code
+      3. Standard E.164 phone normalization (with optional smart US/UK/IE local detection)
     """
     cleaned = raw_digits.strip().rstrip(";").replace(" ", "")
     if not cleaned:
@@ -219,7 +270,11 @@ def resolve_dial_input(
                 speed_dial_key=entry.key,
             )
 
-    normalized = normalize_phone_number(cleaned, default_country_code=default_country_code)
+    normalized = normalize_phone_number(
+        cleaned,
+        default_country_code=default_country_code,
+        smart_us_uk_ie=smart_us_uk_ie,
+    )
     if normalized is None:
         return DialResolution(
             kind=DialKind.INVALID,
@@ -228,7 +283,9 @@ def resolve_dial_input(
         )
 
     known_name = speed_dial.lookup_name_by_phone(
-        normalized, default_country_code=default_country_code
+        normalized,
+        default_country_code=default_country_code,
+        smart_us_uk_ie=smart_us_uk_ie,
     )
     return DialResolution(
         kind=DialKind.PHONE,

@@ -158,6 +158,7 @@ class CallOrchestrator:
             raw_digits,
             self.speed_dial,
             default_country_code=self.config.default_country_code,
+            smart_us_uk_ie=self.config.ata.smart_us_uk_ie_dialing,
         )
         logger.info("Handset dial %r -> %s (%s)", raw_digits, resolution.kind, resolution.e164)
 
@@ -326,7 +327,9 @@ class CallOrchestrator:
             caller_name = event.caller_name
             if caller_number and (not caller_name or caller_name == caller_number):
                 known = self.speed_dial.lookup_name_by_phone(
-                    caller_number, default_country_code=self.config.default_country_code
+                    caller_number,
+                    default_country_code=self.config.default_country_code,
+                    smart_us_uk_ie=self.config.ata.smart_us_uk_ie_dialing,
                 )
                 if known:
                     caller_name = known

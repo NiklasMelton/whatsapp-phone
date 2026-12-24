@@ -212,6 +212,10 @@
             </label>
           </div>
           <label class="checkbox-row">
+            <input type="checkbox" id="adv-smart-us-uk-ie" {{ "checked" if status.settings.smart_us_uk_ie_dialing else "" }}>
+            Smart US / UK / Ireland dialing (dial local formats without country or exit codes; use <code>00</code> or <code>011</code> for other countries)
+          </label>
+          <label class="checkbox-row">
             <input type="checkbox" id="adv-auto-update" {{ "checked" if status.settings.auto_update_enabled else "" }}>
             Enable overnight automatic app updates
           </label>
