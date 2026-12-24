@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import ipaddress
 import logging
 import socket
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -101,7 +103,8 @@ class _SipUdpProtocol(asyncio.DatagramProtocol):
         self._gateway = gateway
 
     def datagram_received(self, data: bytes, addr: tuple[str, int]) -> None:
-        asyncio.create_task(self._gateway._handle_datagram(data, addr))
+        task = asyncio.create_task(self._gateway._handle_datagram(data, addr))
+        self._gateway._track_datagram_task(task)
 
     def error_received(self, exc: Exception) -> None:
         logger.warning("SIP UDP socket error: %s", exc)
@@ -131,11 +134,15 @@ class GrandstreamSIPGateway:
 
         self._registration: _RegistrationState | None = None
         self._dialog: _SipDialog | None = None
+        self._cancelling_dialogs: dict[str, tuple[_SipDialog, float]] = {}
         self._test_ring_dialog: _SipDialog | None = None
         self._test_ring_task: asyncio.Task[None] | None = None
+        self._datagram_tasks: set[asyncio.Task[None]] = set()
+        self._sip_lock = asyncio.Lock()
 
         self._nonces: dict[str, float] = {}
         self._rtp_proc: asyncio.subprocess.Process | None = None
+        self._rtp_ready: bool = False
         self._rtp_stdout_task: asyncio.Task[None] | None = None
         self._rtp_stderr_task: asyncio.Task[None] | None = None
         self._keepalive_task: asyncio.Task[None] | None = None
@@ -155,6 +162,29 @@ class GrandstreamSIPGateway:
 
     def set_event_callback(self, callback: ATAEventCallback) -> None:
         self._callback = callback
+
+    def _track_datagram_task(self, task: asyncio.Task[None]) -> None:
+        self._datagram_tasks.add(task)
+
+        def _done(t: asyncio.Task[None]) -> None:
+            self._datagram_tasks.discard(t)
+            if not t.cancelled():
+                exc = t.exception()
+                if exc is not None:
+                    logger.exception("Unhandled error in SIP datagram handler", exc_info=exc)
+
+        task.add_done_callback(_done)
+
+    def _is_allowed_sip_peer(self, ip_str: str) -> bool:
+        """Accept SIP packets only from the direct-Ethernet ATA subnet or loopback."""
+        try:
+            peer = ipaddress.ip_address(ip_str)
+            if peer.is_loopback:
+                return True
+            ata_net = ipaddress.ip_network(f"{self.ata_config.server_ip}/24", strict=False)
+            return peer in ata_net
+        except ValueError:
+            return False
 
     @property
     def bound_port(self) -> int:
@@ -195,6 +225,12 @@ class GrandstreamSIPGateway:
             with contextlib.suppress(asyncio.CancelledError):
                 await self._test_ring_task
             self._test_ring_task = None
+
+        for task in list(self._datagram_tasks):
+            task.cancel()
+        if self._datagram_tasks:
+            await asyncio.gather(*list(self._datagram_tasks), return_exceptions=True)
+            self._datagram_tasks.clear()
 
         await self.notify_call_ended()
         await self.close_audio()
@@ -238,7 +274,11 @@ class GrandstreamSIPGateway:
         return HandsetStatus(
             connected=registered,
             registered=registered,
-            media_active=self._rtp_proc is not None and self._rtp_proc.returncode is None,
+            media_active=(
+                self._rtp_proc is not None
+                and self._rtp_proc.returncode is None
+                and self._rtp_ready
+            ),
             device_name=device_name,
             ata_ip=reg.ata_ip if reg else self._dhcp_lease_ip,
             ata_mac=self._dhcp_lease_mac,
@@ -361,6 +401,9 @@ class GrandstreamSIPGateway:
                 self._send_bye(dialog)
             elif not dialog.cancel_sent:
                 dialog.cancel_sent = True
+                self._prune_cancelling_dialogs()
+                # Retain briefly so late 487 Request Terminated responses get properly ACKed
+                self._cancelling_dialogs[dialog.call_id] = (dialog, time.monotonic() + 32.0)
                 self._send_cancel(dialog)
 
     async def open_audio_for_prompt(self) -> None:
@@ -384,6 +427,7 @@ class GrandstreamSIPGateway:
 
         proc = self._rtp_proc
         self._rtp_proc = None
+        self._rtp_ready = False
         if proc is None:
             return
         if proc.returncode is None:
@@ -575,6 +619,10 @@ class GrandstreamSIPGateway:
     # --- Incoming SIP Datagram Dispatch ---
 
     async def _handle_datagram(self, data: bytes, addr: tuple[str, int]) -> None:
+        if not self._is_allowed_sip_peer(addr[0]):
+            logger.warning("Ignoring SIP datagram from non-ATA source %s:%d", addr[0], addr[1])
+            return
+
         msg = parse_sip_message(data)
         if msg is None:
             return
@@ -723,82 +771,83 @@ class GrandstreamSIPGateway:
         src_ip, src_port = addr
         cseq_num, _ = req.cseq
 
-        # Retransmitted INVITE for existing dialog -> re-send last response
-        if self._dialog is not None and self._dialog.call_id == req.call_id:
-            if self._dialog.last_response is not None:
-                self._send_bytes(self._dialog.last_response, addr)
-            return
+        async with self._sip_lock:
+            # Retransmitted INVITE for existing dialog -> re-send last response
+            if self._dialog is not None and self._dialog.call_id == req.call_id:
+                if self._dialog.last_response is not None:
+                    self._send_bytes(self._dialog.last_response, addr)
+                return
 
-        if self._dialog is not None:
-            self._send_simple_response(req, addr, 486, "Busy Here")
-            return
+            if self._dialog is not None:
+                self._send_simple_response(req, addr, 486, "Busy Here")
+                return
 
-        dialed_digits = parse_uri_user(req.uri) or parse_uri_user(req.to_header)
-        if not dialed_digits:
-            self._send_simple_response(req, addr, 404, "Not Found")
-            return
+            dialed_digits = parse_uri_user(req.uri) or parse_uri_user(req.to_header)
+            if not dialed_digits:
+                self._send_simple_response(req, addr, 404, "Not Found")
+                return
 
-        offer = parse_sdp(req.body)
-        if offer is None:
-            self._send_simple_response(req, addr, 488, "Not Acceptable Here")
-            return
+            offer = parse_sdp(req.body)
+            if offer is None:
+                self._send_simple_response(req, addr, 488, "Not Acceptable Here")
+                return
 
-        codec, payload_type = select_codec(offer.payload_types, self.audio_config.rtp_codec)
-        dtmf_pt = offer.dtmf_pt if offer.dtmf_pt is not None else DEFAULT_DTMF_PT
-        via_list = self._response_vias(req, src_ip, src_port)
-        local_tag = generate_token(6)
-        to_hdr = ensure_tag(req.to_header, local_tag)
-        remote_contact = (
-            parse_contact_uri(req.get_header("contact") or "")
-            or f"sip:{self.ata_config.sip_user}@{src_ip}:{src_port}"
-        )
-
-        # Learn the directly connected HT801 v2 endpoint if it placed a call before REGISTER
-        if self._registration is None and not self.ata_config.sip_password:
-            from_user = parse_uri_user(req.from_header) or self.ata_config.sip_user
-            now = time.monotonic()
-            self._registration = _RegistrationState(
-                user=from_user,
-                contact_uri=remote_contact,
-                ata_ip=src_ip,
-                ata_port=src_port,
-                user_agent=req.get_header("user-agent") or "Grandstream HT801 v2",
-                expires_at=now + 300.0,
-                last_seen=now,
+            codec, payload_type = select_codec(offer.payload_types, self.audio_config.rtp_codec)
+            dtmf_pt = offer.dtmf_pt if offer.dtmf_pt is not None else DEFAULT_DTMF_PT
+            via_list = self._response_vias(req, src_ip, src_port)
+            local_tag = generate_token(6)
+            to_hdr = ensure_tag(req.to_header, local_tag)
+            remote_contact = (
+                parse_contact_uri(req.get_header("contact") or "")
+                or f"sip:{self.ata_config.sip_user}@{src_ip}:{src_port}"
             )
 
-        # Immediately reply 100 Trying to stop INVITE retransmissions
-        trying = SipResponse(
-            status_code=100,
-            reason="Trying",
-            headers=[
-                *[("Via", v) for v in via_list],
-                ("From", req.from_header),
-                ("To", req.to_header),
-                ("Call-ID", req.call_id),
-                ("CSeq", f"{cseq_num} INVITE"),
-            ],
-        )
-        self._send_bytes(trying.to_bytes(), addr)
+            # Learn the directly connected HT801 v2 endpoint if it placed a call before REGISTER
+            if self._registration is None and not self.ata_config.sip_password:
+                from_user = parse_uri_user(req.from_header) or self.ata_config.sip_user
+                now = time.monotonic()
+                self._registration = _RegistrationState(
+                    user=from_user,
+                    contact_uri=remote_contact,
+                    ata_ip=src_ip,
+                    ata_port=src_port,
+                    user_agent=req.get_header("user-agent") or "Grandstream HT801 v2",
+                    expires_at=now + 300.0,
+                    last_seen=now,
+                )
 
-        self._dialog = _SipDialog(
-            direction="outbound_from_ata",
-            call_id=req.call_id,
-            from_header=req.from_header,
-            to_header=to_hdr,
-            local_tag=local_tag,
-            remote_tag=parse_tag(req.from_header),
-            remote_addr=addr,
-            remote_contact=remote_contact,
-            via_headers=via_list,
-            invite_cseq=cseq_num,
-            remote_rtp_ip=offer.ip,
-            remote_rtp_port=offer.port,
-            codec=codec,
-            payload_type=payload_type,
-            dtmf_pt=dtmf_pt,
-            last_response=trying.to_bytes(),
-        )
+            # Immediately reply 100 Trying to stop INVITE retransmissions
+            trying = SipResponse(
+                status_code=100,
+                reason="Trying",
+                headers=[
+                    *[("Via", v) for v in via_list],
+                    ("From", req.from_header),
+                    ("To", req.to_header),
+                    ("Call-ID", req.call_id),
+                    ("CSeq", f"{cseq_num} INVITE"),
+                ],
+            )
+            self._send_bytes(trying.to_bytes(), addr)
+
+            self._dialog = _SipDialog(
+                direction="outbound_from_ata",
+                call_id=req.call_id,
+                from_header=req.from_header,
+                to_header=to_hdr,
+                local_tag=local_tag,
+                remote_tag=parse_tag(req.from_header),
+                remote_addr=addr,
+                remote_contact=remote_contact,
+                via_headers=via_list,
+                invite_cseq=cseq_num,
+                remote_rtp_ip=offer.ip,
+                remote_rtp_port=offer.port,
+                codec=codec,
+                payload_type=payload_type,
+                dtmf_pt=dtmf_pt,
+                last_response=trying.to_bytes(),
+            )
         logger.info(
             "HT801 v2 INVITE digits=%r rtp=%s:%d codec=%s",
             dialed_digits,
@@ -806,6 +855,7 @@ class GrandstreamSIPGateway:
             offer.port,
             codec.upper(),
         )
+        # Emit outside _sip_lock so CANCEL/BYE/REGISTER are never blocked by dialing
         await self._emit(DialCommandEvent(digits=dialed_digits))
 
     def _handle_ack(self, req: SipRequest) -> None:
@@ -891,6 +941,21 @@ class GrandstreamSIPGateway:
             await self._handle_pi_invite_response(self._test_ring_dialog, resp, is_test_ring=True)
             return
 
+        # Late final responses (e.g. 487 Request Terminated) for a recently cancelled INVITE
+        self._prune_cancelling_dialogs()
+        cancelling = self._cancelling_dialogs.get(resp.call_id)
+        if cancelling is not None and method == "INVITE" and resp.status_code >= 200:
+            c_dialog, _ = cancelling
+            remote_tag = parse_tag(resp.to_header)
+            if remote_tag:
+                c_dialog.remote_tag = remote_tag
+                c_dialog.to_header = resp.to_header
+            self._send_ack_for_pi_invite(c_dialog, is_2xx=(200 <= resp.status_code < 300))
+            if 200 <= resp.status_code < 300:
+                self._send_bye(c_dialog)
+            self._cancelling_dialogs.pop(resp.call_id, None)
+            return
+
         dialog = self._dialog
         if dialog is None or resp.call_id != dialog.call_id:
             return
@@ -921,8 +986,8 @@ class GrandstreamSIPGateway:
             dialog.retransmit_task.cancel()
             dialog.retransmit_task = None
 
-        # Always ACK final responses (2xx and 3xx-6xx) per RFC 3261
-        self._send_ack_for_pi_invite(dialog)
+        # Always ACK final responses (2xx uses fresh branch; 3xx-6xx reuses INVITE branch)
+        self._send_ack_for_pi_invite(dialog, is_2xx=(200 <= code < 300))
 
         if 200 <= code < 300:
             if dialog.answered:
@@ -1030,17 +1095,41 @@ class GrandstreamSIPGateway:
         )
         payload = req.to_bytes()
         self._send_bytes(payload, dialog.remote_addr)
+
+        async def _on_invite_timeout() -> None:
+            if (
+                dialog.direction == "inbound_to_ata"
+                and self._dialog is dialog
+                and not dialog.answered
+            ):
+                logger.warning(
+                    "HT801 v2 did not respond to incoming INVITE (%s); clearing dialog",
+                    dialog.call_id,
+                )
+                self._dialog = None
+                await self.close_audio()
+                await self._emit(HangupCommandEvent())
+
         dialog.retransmit_task = asyncio.create_task(
-            self._retransmit_loop(payload, dialog.remote_addr)
+            self._retransmit_loop(
+                payload,
+                dialog.remote_addr,
+                on_exhausted=_on_invite_timeout if dialog.direction == "inbound_to_ata" else None,
+            )
         )
 
-    def _send_ack_for_pi_invite(self, dialog: _SipDialog) -> None:
-        branch = f"z9hG4bK{generate_token(8)}"
+    def _send_ack_for_pi_invite(self, dialog: _SipDialog, *, is_2xx: bool = True) -> None:
+        # RFC 3261 §17.1.1.3: ACK for non-2xx MUST reuse exact top Via branch from INVITE
+        if is_2xx or not dialog.via_headers:
+            branch = f"z9hG4bK{generate_token(8)}"
+            via = f"SIP/2.0/UDP {self._advertised_host_port()};branch={branch};rport"
+        else:
+            via = dialog.via_headers[0]
         req = SipRequest(
             method="ACK",
             uri=dialog.remote_contact,
             headers=[
-                ("Via", f"SIP/2.0/UDP {self._advertised_host_port()};branch={branch};rport"),
+                ("Via", via),
                 ("Max-Forwards", "70"),
                 ("From", dialog.from_header),
                 ("To", dialog.to_header),
@@ -1174,15 +1263,29 @@ class GrandstreamSIPGateway:
         if self._transport is not None:
             self._transport.sendto(payload, addr)
 
-    async def _retransmit_loop(self, payload: bytes, addr: tuple[str, int]) -> None:
+    async def _retransmit_loop(
+        self,
+        payload: bytes,
+        addr: tuple[str, int],
+        *,
+        on_exhausted: Callable[[], Awaitable[None]] | None = None,
+    ) -> None:
         delay = 0.5
         try:
             for _ in range(4):
                 await asyncio.sleep(delay)
                 self._send_bytes(payload, addr)
                 delay = min(4.0, delay * 2.0)
+            if on_exhausted is not None:
+                await on_exhausted()
         except asyncio.CancelledError:
             return
+
+    def _prune_cancelling_dialogs(self) -> None:
+        now = time.monotonic()
+        expired = [cid for cid, (_d, exp) in self._cancelling_dialogs.items() if exp <= now]
+        for cid in expired:
+            del self._cancelling_dialogs[cid]
 
     def _prune_nonces(self) -> None:
         now = time.monotonic()
@@ -1244,6 +1347,7 @@ class GrandstreamSIPGateway:
             self.audio_config.virtual_mic_sink,
         ]
         logger.info("Starting wp-rtp-bridge: %s", " ".join(cmd))
+        self._rtp_ready = False
         self._rtp_proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
@@ -1276,10 +1380,24 @@ class GrandstreamSIPGateway:
                 if not line:
                     break
                 text = line.decode("utf-8", errors="ignore").strip()
-                if text:
+                if not text:
+                    continue
+                if text.startswith("INFO PA streams ready"):
+                    self._rtp_ready = True
+                    logger.info("wp-rtp-bridge: %s", text)
+                elif text.startswith("STATS "):
+                    logger.debug("wp-rtp-bridge: %s", text)
+                else:
                     logger.info("wp-rtp-bridge: %s", text)
         except asyncio.CancelledError:
             return
+        finally:
+            if self._rtp_proc is proc:
+                self._rtp_ready = False
+                if proc.returncode is not None and proc.returncode != 0 and not self._stopping:
+                    logger.warning(
+                        "wp-rtp-bridge exited unexpectedly with code %d", proc.returncode
+                    )
 
     # --- Periodic Keepalive & Link Monitoring ---
 

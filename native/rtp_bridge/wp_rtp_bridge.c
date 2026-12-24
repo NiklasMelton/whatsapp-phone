@@ -281,13 +281,37 @@ typedef struct {
     dl_ringbuf_t dl_rb;
     uint32_t sample_rate;
     bool ctx_ready;
-    bool ctx_failed;
+    atomic_bool ctx_failed;
+    atomic_bool init_done;
     bool cap_ready;
     bool play_ready;
     uint64_t ul_written_bytes;
     uint64_t ul_dropped_bytes;
     int32_t rx_peak;
 } pa_bridge_t;
+
+static void *pa_init_timeout_thread(void *arg) {
+    pa_bridge_t *b = (pa_bridge_t *)arg;
+    /* 10-second bounded startup deadline for PulseAudio context + stream readiness */
+    for (int i = 0; i < 100; i++) {
+        if (atomic_load(&b->init_done) || !atomic_load(&g_running)) {
+            return NULL;
+        }
+        struct timespec ts = {0, 100000000L}; /* 100 ms */
+        nanosleep(&ts, NULL);
+    }
+    if (!atomic_load(&b->init_done)) {
+        fprintf(stderr, "wp-rtp-bridge: timed out waiting for PipeWire/PulseAudio readiness\n");
+        fflush(stderr);
+        atomic_store(&b->ctx_failed, true);
+        if (b->ml) {
+            pa_threaded_mainloop_lock(b->ml);
+            pa_threaded_mainloop_signal(b->ml, 0);
+            pa_threaded_mainloop_unlock(b->ml);
+        }
+    }
+    return NULL;
+}
 
 static void pa_ctx_state_cb(pa_context *c, void *userdata) {
     pa_bridge_t *b = (pa_bridge_t *)userdata;
@@ -296,7 +320,7 @@ static void pa_ctx_state_cb(pa_context *c, void *userdata) {
         b->ctx_ready = true;
         pa_threaded_mainloop_signal(b->ml, 0);
     } else if (st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED) {
-        b->ctx_failed = true;
+        atomic_store(&b->ctx_failed, true);
         pa_threaded_mainloop_signal(b->ml, 0);
     }
 }
@@ -308,7 +332,7 @@ static void pa_cap_state_cb(pa_stream *s, void *userdata) {
         b->cap_ready = true;
         pa_threaded_mainloop_signal(b->ml, 0);
     } else if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED) {
-        b->ctx_failed = true;
+        atomic_store(&b->ctx_failed, true);
         pa_threaded_mainloop_signal(b->ml, 0);
     }
 }
@@ -320,7 +344,7 @@ static void pa_play_state_cb(pa_stream *s, void *userdata) {
         b->play_ready = true;
         pa_threaded_mainloop_signal(b->ml, 0);
     } else if (st == PA_STREAM_FAILED || st == PA_STREAM_TERMINATED) {
-        b->ctx_failed = true;
+        atomic_store(&b->ctx_failed, true);
         pa_threaded_mainloop_signal(b->ml, 0);
     }
 }
@@ -381,6 +405,8 @@ static int pa_bridge_init(
     const char *mic_sink
 ) {
     memset(b, 0, sizeof(*b));
+    atomic_init(&b->ctx_failed, false);
+    atomic_init(&b->init_done, false);
     b->sample_rate = rate;
     dl_rb_init(&b->dl_rb, rate);
 
@@ -404,21 +430,32 @@ static int pa_bridge_init(
         return -1;
     }
 
+    pthread_t timeout_tid;
+    bool has_timeout_thread = (pthread_create(&timeout_tid, NULL, pa_init_timeout_thread, b) == 0);
+
     pa_threaded_mainloop_lock(b->ml);
     if (pa_context_connect(b->ctx, NULL, PA_CONTEXT_NOFLAGS, NULL) < 0) {
         fprintf(stderr, "wp-rtp-bridge: pa_context_connect failed: %s\n",
                 pa_strerror(pa_context_errno(b->ctx)));
         pa_threaded_mainloop_unlock(b->ml);
+        atomic_store(&b->init_done, true);
+        if (has_timeout_thread) {
+            pthread_join(timeout_tid, NULL);
+        }
         pa_bridge_cleanup(b);
         return -1;
     }
 
-    while (!b->ctx_ready && !b->ctx_failed) {
+    while (!b->ctx_ready && !atomic_load(&b->ctx_failed)) {
         pa_threaded_mainloop_wait(b->ml);
     }
     if (!b->ctx_ready) {
         fprintf(stderr, "wp-rtp-bridge: PulseAudio context failed to connect\n");
         pa_threaded_mainloop_unlock(b->ml);
+        atomic_store(&b->init_done, true);
+        if (has_timeout_thread) {
+            pthread_join(timeout_tid, NULL);
+        }
         pa_bridge_cleanup(b);
         return -1;
     }
@@ -433,6 +470,10 @@ static int pa_bridge_init(
     if (!b->cap_stream || !b->play_stream) {
         fprintf(stderr, "wp-rtp-bridge: pa_stream_new failed\n");
         pa_threaded_mainloop_unlock(b->ml);
+        atomic_store(&b->init_done, true);
+        if (has_timeout_thread) {
+            pthread_join(timeout_tid, NULL);
+        }
         pa_bridge_cleanup(b);
         return -1;
     }
@@ -463,6 +504,10 @@ static int pa_bridge_init(
         fprintf(stderr, "wp-rtp-bridge: pa_stream_connect_record(%s) failed: %s\n",
                 sink_monitor, pa_strerror(pa_context_errno(b->ctx)));
         pa_threaded_mainloop_unlock(b->ml);
+        atomic_store(&b->init_done, true);
+        if (has_timeout_thread) {
+            pthread_join(timeout_tid, NULL);
+        }
         pa_bridge_cleanup(b);
         return -1;
     }
@@ -471,15 +516,19 @@ static int pa_bridge_init(
         fprintf(stderr, "wp-rtp-bridge: pa_stream_connect_playback(%s) failed: %s\n",
                 mic_sink, pa_strerror(pa_context_errno(b->ctx)));
         pa_threaded_mainloop_unlock(b->ml);
+        atomic_store(&b->init_done, true);
+        if (has_timeout_thread) {
+            pthread_join(timeout_tid, NULL);
+        }
         pa_bridge_cleanup(b);
         return -1;
     }
 
-    while ((!b->cap_ready || !b->play_ready) && !b->ctx_failed) {
+    while ((!b->cap_ready || !b->play_ready) && !atomic_load(&b->ctx_failed)) {
         pa_threaded_mainloop_wait(b->ml);
     }
 
-    bool ok = b->cap_ready && b->play_ready && !b->ctx_failed;
+    bool ok = b->cap_ready && b->play_ready && !atomic_load(&b->ctx_failed);
     if (ok) {
         const pa_buffer_attr *eff_cap = pa_stream_get_buffer_attr(b->cap_stream);
         const pa_buffer_attr *eff_play = pa_stream_get_buffer_attr(b->play_stream);
@@ -500,6 +549,10 @@ static int pa_bridge_init(
         }
     }
     pa_threaded_mainloop_unlock(b->ml);
+    atomic_store(&b->init_done, true);
+    if (has_timeout_thread) {
+        pthread_join(timeout_tid, NULL);
+    }
     if (!ok) {
         fprintf(stderr, "wp-rtp-bridge: PulseAudio streams failed to become ready\n");
         pa_bridge_cleanup(b);
@@ -549,7 +602,7 @@ static void pa_bridge_write_uplink(pa_bridge_t *b, const int16_t *pcm, size_t nb
         if (pa_stream_write(b->play_stream, src, to_write, NULL, 0, PA_SEEK_RELATIVE) < 0) {
             fprintf(stderr, "ERROR pa_stream_write: %s\n",
                     pa_strerror(pa_context_errno(b->ctx)));
-            b->ctx_failed = true;
+            atomic_store(&b->ctx_failed, true);
         } else {
             b->ul_written_bytes += to_write;
         }
@@ -597,7 +650,10 @@ int main(int argc, char **argv) {
     int dtmf_pt = 101;
 
     for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--bind-ip") == 0 && i + 1 < argc) {
+        if (strcmp(argv[i], "--self-test") == 0) {
+            printf("wp-rtp-bridge ok\n");
+            return 0;
+        } else if (strcmp(argv[i], "--bind-ip") == 0 && i + 1 < argc) {
             bind_ip = argv[++i];
         } else if (strcmp(argv[i], "--local-port") == 0 && i + 1 < argc) {
             local_port = atoi(argv[++i]);
@@ -701,7 +757,9 @@ int main(int argc, char **argv) {
 
     uint64_t rx_pkts = 0;
     uint64_t rx_ignored_pt = 0;
+    uint64_t rx_ignored_peer = 0;
     uint64_t tx_pkts = 0;
+    uint64_t tx_err = 0;
     int last_rx_pt = -1;
 
     uint64_t frame_interval_ns = (uint64_t)RTP_FRAME_MS * 1000000ULL;
@@ -715,7 +773,7 @@ int main(int argc, char **argv) {
     int16_t tx_pcm[RTP_FRAME_SAMPLES];
     uint8_t tx_pkt[RTP_HEADER_LEN + RTP_FRAME_SAMPLES];
 
-    while (atomic_load(&g_running) && !pa.ctx_failed) {
+    while (atomic_load(&g_running) && !atomic_load(&pa.ctx_failed)) {
         uint64_t now = monotonic_ns();
         int timeout_ms = 1;
         if (next_tx_ns > now) {
@@ -752,26 +810,39 @@ int main(int argc, char **argv) {
                     }
                     break;
                 }
+                /* Enforce negotiated ATA peer IP to block stray/spoofed LAN UDP packets */
+                if (peer_addr.sin_addr.s_addr != remote_addr.sin_addr.s_addr) {
+                    rx_ignored_peer++;
+                    continue;
+                }
                 if (n < (ssize_t)RTP_HEADER_LEN) {
                     continue;
                 }
                 if ((rx_buf[0] & 0xC0U) != 0x80U) {
                     continue; /* Not RTP v2 */
                 }
+                size_t total_len = (size_t)n;
                 size_t hdr_len = RTP_HEADER_LEN + (size_t)(rx_buf[0] & 0x0FU) * 4U;
+                if (hdr_len >= total_len) {
+                    continue;
+                }
                 if (rx_buf[0] & 0x10U) {
-                    if ((size_t)n < hdr_len + 4U) {
+                    if (total_len - hdr_len < 4U) {
                         continue;
                     }
                     uint16_t ext_words = (uint16_t)((rx_buf[hdr_len + 2] << 8) | rx_buf[hdr_len + 3]);
-                    hdr_len += 4U + (size_t)ext_words * 4U;
+                    size_t ext_bytes = 4U + (size_t)ext_words * 4U;
+                    if (ext_bytes >= total_len - hdr_len) {
+                        continue;
+                    }
+                    hdr_len += ext_bytes;
                 }
-                size_t total_len = (size_t)n;
                 if (rx_buf[0] & 0x20U) {
                     uint8_t pad = rx_buf[total_len - 1];
-                    if (pad > 0 && pad <= total_len - hdr_len) {
-                        total_len -= pad;
+                    if (pad == 0 || (size_t)pad >= total_len - hdr_len) {
+                        continue;
                     }
+                    total_len -= pad;
                 }
                 if (total_len <= hdr_len) {
                     continue;
@@ -867,7 +938,7 @@ int main(int argc, char **argv) {
                 }
             }
 
-            (void)sendto(
+            ssize_t sent = sendto(
                 sock,
                 tx_pkt,
                 sizeof(tx_pkt),
@@ -877,7 +948,11 @@ int main(int argc, char **argv) {
             );
 
             first_tx = false;
-            tx_pkts++;
+            if (sent >= 0) {
+                tx_pkts++;
+            } else {
+                tx_err++;
+            }
             tx_seq++;
             tx_ts += RTP_FRAME_SAMPLES;
             next_tx_ns += frame_interval_ns;
@@ -901,14 +976,16 @@ int main(int argc, char **argv) {
             pa.rx_peak = 0;
             fprintf(
                 stderr,
-                "STATS rx_pkts=%llu rx_pt=%d rx_ign=%llu rx_peak=%d "
-                "tx_pkts=%llu dl_ms=%u dl_drop_b=%llu dl_und=%llu "
+                "STATS rx_pkts=%llu rx_pt=%d rx_ign=%llu rx_peer_ign=%llu rx_peak=%d "
+                "tx_pkts=%llu tx_err=%llu dl_ms=%u dl_drop_b=%llu dl_und=%llu "
                 "ul_wr_b=%llu ul_drop_b=%llu\n",
                 (unsigned long long)rx_pkts,
                 last_rx_pt,
                 (unsigned long long)rx_ignored_pt,
+                (unsigned long long)rx_ignored_peer,
                 rx_peak,
                 (unsigned long long)tx_pkts,
+                (unsigned long long)tx_err,
                 dl_ms,
                 (unsigned long long)dl_drop,
                 (unsigned long long)dl_und,

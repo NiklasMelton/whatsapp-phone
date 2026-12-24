@@ -165,6 +165,8 @@ class PlaywrightWhatsAppController:
         self._running = False
         self._watchdog_task: asyncio.Task[None] | None = None
         self._nav_lock = asyncio.Lock()
+        self._call_action_depth: int = 0
+        self._last_dial_click_ts: float = 0.0
         self._last_auto_reload_ts: float = 0.0
         self._loading_since_ts: float | None = None
         self._active_chat_phone: str | None = None
@@ -217,14 +219,18 @@ class PlaywrightWhatsAppController:
             try:
                 if not self._cdp_connected or self._page is None:
                     await self._connect_cdp()
-                if self._page is not None and not self._nav_lock.locked():
+                if (
+                    self._page is not None
+                    and not self._nav_lock.locked()
+                    and self._call_action_depth == 0
+                ):
                     await self._check_health_and_state()
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
                 self._last_error = str(exc)
                 logger.warning("WhatsApp CDP watchdog error: %s", exc)
-                if not self._nav_lock.locked():
+                if not self._nav_lock.locked() and self._call_action_depth == 0:
                     await self._disconnect_cdp()
             await asyncio.sleep(self.health_interval_sec)
 
@@ -267,6 +273,7 @@ class PlaywrightWhatsAppController:
             await self._install_observer(page)
 
     async def _disconnect_cdp(self) -> None:
+        was_connected = self._cdp_connected
         self._cdp_connected = False
         self._page = None
         self._active_chat_phone = None
@@ -279,6 +286,8 @@ class PlaywrightWhatsAppController:
             with contextlib.suppress(Exception):
                 await self._playwright.stop()
             self._playwright = None
+        if was_connected:
+            await self._set_link_state(WhatsAppLinkState.DISCONNECTED)
 
     async def _bind_dom_observer(self, page: Any) -> None:
         async def _on_dom_event(_source: Any, payload: dict[str, Any]) -> None:
@@ -296,7 +305,11 @@ class PlaywrightWhatsAppController:
         with contextlib.suppress(Exception):
             await page.expose_binding("__wpCallEvent", _on_dom_event)
 
-        page.on("framenavigated", lambda _frame: asyncio.create_task(self._install_observer(page)))
+        def _on_frame_navigated(frame: Any) -> None:
+            if frame == page.main_frame:
+                asyncio.create_task(self._install_observer(page))
+
+        page.on("framenavigated", _on_frame_navigated)
         await self._install_observer(page)
 
     async def _install_observer(self, page: Any) -> None:
@@ -657,6 +670,7 @@ class PlaywrightWhatsAppController:
             return False
         self._clear_selector_warning("voice_call_button")
         await call_btn.click(timeout=3000)
+        self._last_dial_click_ts = asyncio.get_running_loop().time()
         return True
 
     async def _close_new_chat_drawer(self) -> None:
@@ -678,8 +692,6 @@ class PlaywrightWhatsAppController:
         call_sels = list(self.selectors.chat_and_dial.get("voice_call_button", ()))
         if not search_sels or not new_chat_sels:
             return False
-
-        prev_title = await self._current_chat_header_title()
 
         # Instant DOM check whether New chat search box is already open
         search_input = await self._wait_any_visible_selector(tuple(search_sels), timeout_ms=0)
@@ -804,15 +816,17 @@ class PlaywrightWhatsAppController:
                         if (candidates.length === 0) {
                             return {status: noRes ? "no_results" : "waiting"};
                         }
-                        if (candidates.length > 3) {
-                            const exact = candidates.find(c => c.digitMatch);
-                            if (!exact) return {status: "waiting"};
-                            exact.el.setAttribute("data-wp-dial-target", "1");
-                            return {status: "found", title: exact.title};
+                        // Require an unambiguous positive digit match before clicking in fast path;
+                        // otherwise fall back to WhatsApp's authoritative /send?phone=... URL.
+                        const matched = candidates.filter(c => c.digitMatch);
+                        if (matched.length === 1) {
+                            matched[0].el.setAttribute("data-wp-dial-target", "1");
+                            return {status: "found", title: matched[0].title};
                         }
-                        const chosen = candidates.find(c => c.digitMatch) || candidates[0];
-                        chosen.el.setAttribute("data-wp-dial-target", "1");
-                        return {status: "found", title: chosen.title};
+                        if (matched.length > 1) {
+                            return {status: "no_results"};
+                        }
+                        return {status: "waiting"};
                     }""",
                     {"targetDigits": target_digits},
                 )
@@ -886,13 +900,13 @@ class PlaywrightWhatsAppController:
             cur_title = str(state.get("title", ""))
             call_sel = state.get("callSel")
             title_matches = bool(cur_title) and (
-                cur_title == selected_title
-                or (cur_title != prev_title)
+                (bool(selected_title) and cur_title == selected_title)
                 or _digits_only(cur_title) == target_digits
             )
             if not state.get("drawerOpen") and title_matches and call_sel:
                 self._clear_selector_warning("voice_call_button")
                 await self._page.locator(str(call_sel)).first.click(timeout=2500)
+                self._last_dial_click_ts = asyncio.get_running_loop().time()
                 self._active_chat_phone = e164_phone
                 self._active_chat_title = cur_title
                 return True
@@ -928,8 +942,11 @@ class PlaywrightWhatsAppController:
                             if (isVis(el)) { el.click(); return {status: "dismissed"}; }
                         } catch (_) {}
                     }
-                    const invalidRe =
-                        /invalid|(?:isn['\u2019]t|is not|not)\s+(?:registered\s+)?on\s+whatsapp/i;
+                    const invalidRe = new RegExp(
+                        "invalid|(?:isn['\u2019]t|is not|not)"
+                        + "\\\\s+(?:registered\\\\s+)?on\\\\s+whatsapp",
+                        "i",
+                    );
                     const clickDialogOk = (root) => {
                         const okBtn = [...root.querySelectorAll("button")].find(
                             b => isVis(b) && /^(ok|close)$/i.test(
@@ -1007,8 +1024,14 @@ class PlaywrightWhatsAppController:
             if status == "call_ready" and probe.get("callSel"):
                 self._clear_selector_warning("voice_call_button")
                 await self._page.locator(str(probe["callSel"])).first.click(timeout=3000)
-                self._active_chat_phone = e164_phone
-                self._active_chat_title = await self._current_chat_header_title()
+                self._last_dial_click_ts = asyncio.get_running_loop().time()
+                header_title = await self._current_chat_header_title()
+                if header_title:
+                    self._active_chat_phone = e164_phone
+                    self._active_chat_title = header_title
+                else:
+                    self._active_chat_phone = None
+                    self._active_chat_title = None
                 dt = asyncio.get_running_loop().time() - t0
                 logger.info(
                     "Placed WhatsApp voice call to %s in %.2fs (url_fallback)",
@@ -1025,8 +1048,14 @@ class PlaywrightWhatsAppController:
                 if call_btn is not None:
                     self._clear_selector_warning("voice_call_button")
                     await call_btn.click(timeout=3000)
-                    self._active_chat_phone = e164_phone
-                    self._active_chat_title = await self._current_chat_header_title()
+                    self._last_dial_click_ts = asyncio.get_running_loop().time()
+                    header_title = await self._current_chat_header_title()
+                    if header_title:
+                        self._active_chat_phone = e164_phone
+                        self._active_chat_title = header_title
+                    else:
+                        self._active_chat_phone = None
+                        self._active_chat_title = None
                     dt = asyncio.get_running_loop().time() - t0
                     logger.info(
                         "Placed WhatsApp voice call to %s in %.2fs (url_fallback)",
@@ -1105,134 +1134,159 @@ class PlaywrightWhatsAppController:
         if self._page is None:
             return False
 
-        accept_sels = self.selectors.call_controls.get("accept_call_button", ())
-        end_sels = self.selectors.call_controls.get("end_call_button", ())
-        active_sels = self.selectors.call_controls.get("active_call_markers", ())
+        self._call_action_depth += 1
+        try:
+            accept_sels = self.selectors.call_controls.get("accept_call_button", ())
+            end_sels = self.selectors.call_controls.get("end_call_button", ())
+            active_sels = self.selectors.call_controls.get("active_call_markers", ())
 
-        deadline = asyncio.get_running_loop().time() + 4.5
-        clicked_once = False
+            deadline = asyncio.get_running_loop().time() + 4.5
+            clicked_once = False
 
-        while asyncio.get_running_loop().time() < deadline:
-            if await self._dismiss_call_blocking_dialogs():
-                await asyncio.sleep(0.08)
+            while asyncio.get_running_loop().time() < deadline:
+                if await self._dismiss_call_blocking_dialogs():
+                    await asyncio.sleep(0.08)
 
-            accept_vis = await self._any_visible_fast(accept_sels)
-            end_vis = await self._any_visible_fast(end_sels)
-            if end_vis:
-                await self._ensure_camera_off()
-                await self._dismiss_call_blocking_dialogs()
-                logger.info("WhatsApp answer_incoming_call -> True (end_call_visible)")
-                return True
-
-            if not accept_vis:
-                if clicked_once or await self._any_visible_fast(active_sels):
+                accept_vis = await self._any_visible_fast(accept_sels)
+                end_vis = await self._any_visible_fast(end_sels)
+                if end_vis:
                     await self._ensure_camera_off()
                     await self._dismiss_call_blocking_dialogs()
-                    logger.info("WhatsApp answer_incoming_call -> True (accept_cleared)")
+                    logger.info("WhatsApp answer_incoming_call -> True (end_call_visible)")
                     return True
-                logger.info("WhatsApp answer_incoming_call -> False (no Accept button visible)")
-                return False
 
-            # Guarantee incoming video calls answer with video off
-            await self._ensure_camera_off()
-            if await self._dismiss_call_blocking_dialogs():
-                await asyncio.sleep(0.08)
-
-            if await self._click_clean(accept_sels, visible_timeout_ms=200, click_timeout_ms=900):
-                clicked_once = True
-                settle_deadline = min(deadline, asyncio.get_running_loop().time() + 1.2)
-                while asyncio.get_running_loop().time() < settle_deadline:
-                    if await self._dismiss_call_blocking_dialogs():
-                        await asyncio.sleep(0.08)
-                        break
-                    accept_gone = not await self._any_visible_fast(accept_sels)
-                    end_now = await self._any_visible_fast(end_sels)
-                    if accept_gone or end_now:
+                if not accept_vis:
+                    if clicked_once or await self._any_visible_fast(active_sels):
                         await self._ensure_camera_off()
                         await self._dismiss_call_blocking_dialogs()
-                        logger.info("WhatsApp answer_incoming_call -> True")
+                        logger.info("WhatsApp answer_incoming_call -> True (accept_cleared)")
                         return True
-                    await asyncio.sleep(0.05)
-            else:
-                await asyncio.sleep(0.08)
+                    logger.info("WhatsApp answer_incoming_call -> False (no Accept button visible)")
+                    return False
 
-        if clicked_once and (
-            not await self._any_visible_fast(accept_sels)
-            or await self._any_visible_fast(end_sels)
-        ):
-            await self._ensure_camera_off()
-            await self._dismiss_call_blocking_dialogs()
-            logger.info("WhatsApp answer_incoming_call -> True (post_loop)")
-            return True
+                # Guarantee incoming video calls answer with video off
+                await self._ensure_camera_off()
+                if await self._dismiss_call_blocking_dialogs():
+                    await asyncio.sleep(0.08)
 
-        logger.warning("WhatsApp answer_incoming_call -> False (could not verify answer)")
-        return False
+                if await self._click_clean(
+                    accept_sels, visible_timeout_ms=200, click_timeout_ms=900
+                ):
+                    clicked_once = True
+                    settle_deadline = min(deadline, asyncio.get_running_loop().time() + 1.2)
+                    while asyncio.get_running_loop().time() < settle_deadline:
+                        if await self._dismiss_call_blocking_dialogs():
+                            await asyncio.sleep(0.08)
+                            break
+                        accept_gone = not await self._any_visible_fast(accept_sels)
+                        end_now = await self._any_visible_fast(end_sels)
+                        if accept_gone or end_now:
+                            await self._ensure_camera_off()
+                            await self._dismiss_call_blocking_dialogs()
+                            logger.info("WhatsApp answer_incoming_call -> True")
+                            return True
+                        await asyncio.sleep(0.05)
+                else:
+                    await asyncio.sleep(0.08)
+
+            if clicked_once and (
+                not await self._any_visible_fast(accept_sels)
+                or await self._any_visible_fast(end_sels)
+            ):
+                await self._ensure_camera_off()
+                await self._dismiss_call_blocking_dialogs()
+                logger.info("WhatsApp answer_incoming_call -> True (post_loop)")
+                return True
+
+            logger.warning("WhatsApp answer_incoming_call -> False (could not verify answer)")
+            return False
+        finally:
+            self._call_action_depth = max(0, self._call_action_depth - 1)
 
     async def decline_incoming_call(self) -> bool:
         if self._page is None:
             return False
 
-        decline_sels = self.selectors.call_controls.get("decline_call_button", ())
-        deadline = asyncio.get_running_loop().time() + 2.5
-        clicked_once = False
+        self._call_action_depth += 1
+        try:
+            decline_sels = self.selectors.call_controls.get("decline_call_button", ())
+            deadline = asyncio.get_running_loop().time() + 2.5
+            clicked_once = False
 
-        while asyncio.get_running_loop().time() < deadline:
-            if await self._dismiss_call_blocking_dialogs():
-                await asyncio.sleep(0.08)
-            if not await self._any_visible_fast(decline_sels):
-                logger.info("WhatsApp decline_incoming_call -> %s", clicked_once)
-                return clicked_once
-            if await self._click_clean(decline_sels, visible_timeout_ms=200, click_timeout_ms=900):
-                clicked_once = True
-                settle_deadline = min(deadline, asyncio.get_running_loop().time() + 0.6)
-                while asyncio.get_running_loop().time() < settle_deadline:
-                    if await self._dismiss_call_blocking_dialogs():
-                        await asyncio.sleep(0.08)
-                        break
-                    if not await self._any_visible_fast(decline_sels):
-                        logger.info("WhatsApp decline_incoming_call -> True")
-                        return True
-                    await asyncio.sleep(0.05)
-            else:
-                await asyncio.sleep(0.08)
+            while asyncio.get_running_loop().time() < deadline:
+                if await self._dismiss_call_blocking_dialogs():
+                    await asyncio.sleep(0.08)
+                if not await self._any_visible_fast(decline_sels):
+                    logger.info("WhatsApp decline_incoming_call -> %s", clicked_once)
+                    return clicked_once
+                if await self._click_clean(
+                    decline_sels, visible_timeout_ms=200, click_timeout_ms=900
+                ):
+                    clicked_once = True
+                    settle_deadline = min(deadline, asyncio.get_running_loop().time() + 0.6)
+                    while asyncio.get_running_loop().time() < settle_deadline:
+                        if await self._dismiss_call_blocking_dialogs():
+                            await asyncio.sleep(0.08)
+                            break
+                        if not await self._any_visible_fast(decline_sels):
+                            logger.info("WhatsApp decline_incoming_call -> True")
+                            return True
+                        await asyncio.sleep(0.05)
+                else:
+                    await asyncio.sleep(0.08)
 
-        ok = clicked_once and not await self._any_visible_fast(decline_sels)
-        logger.info("WhatsApp decline_incoming_call -> %s", ok)
-        return ok
+            ok = clicked_once and not await self._any_visible_fast(decline_sels)
+            logger.info("WhatsApp decline_incoming_call -> %s", ok)
+            return ok
+        finally:
+            self._call_action_depth = max(0, self._call_action_depth - 1)
 
     async def end_call(self) -> bool:
         if self._page is None:
             return False
 
-        end_sels = self.selectors.call_controls.get("end_call_button", ())
-        decline_sels = self.selectors.call_controls.get("decline_call_button", ())
-        deadline = asyncio.get_running_loop().time() + 2.5
+        self._call_action_depth += 1
+        try:
+            end_sels = self.selectors.call_controls.get("end_call_button", ())
+            decline_sels = self.selectors.call_controls.get("decline_call_button", ())
+            now = asyncio.get_running_loop().time()
+            # If user hung up right after Voice Call click, wait briefly for End Call
+            recent_dial = self._last_dial_click_ts > 0.0 and (now - self._last_dial_click_ts) < 4.0
+            deadline = now + 2.5
 
-        while asyncio.get_running_loop().time() < deadline:
-            if await self._dismiss_call_blocking_dialogs():
-                await asyncio.sleep(0.08)
+            while asyncio.get_running_loop().time() < deadline:
+                if await self._dismiss_call_blocking_dialogs():
+                    await asyncio.sleep(0.08)
 
-            if await self._any_visible_fast(end_sels):
-                if await self._click_clean(end_sels, visible_timeout_ms=200, click_timeout_ms=900):
-                    logger.info("WhatsApp end_call click -> True")
-                    return True
-                await asyncio.sleep(0.08)
-                continue
+                if await self._any_visible_fast(end_sels):
+                    if await self._click_clean(
+                        end_sels, visible_timeout_ms=200, click_timeout_ms=900
+                    ):
+                        logger.info("WhatsApp end_call click -> True")
+                        return True
+                    await asyncio.sleep(0.08)
+                    continue
 
-            if await self._any_visible_fast(decline_sels):
-                if await self._click_clean(
-                    decline_sels, visible_timeout_ms=200, click_timeout_ms=900
-                ):
-                    logger.info("WhatsApp end_call fallback decline click -> True")
-                    return True
-                await asyncio.sleep(0.08)
-                continue
+                if await self._any_visible_fast(decline_sels):
+                    if await self._click_clean(
+                        decline_sels, visible_timeout_ms=200, click_timeout_ms=900
+                    ):
+                        logger.info("WhatsApp end_call fallback decline click -> True")
+                        return True
+                    await asyncio.sleep(0.08)
+                    continue
+
+                if recent_dial:
+                    await asyncio.sleep(0.1)
+                    continue
+
+                logger.info("WhatsApp end_call click -> False")
+                return False
 
             logger.info("WhatsApp end_call click -> False")
             return False
-
-        logger.info("WhatsApp end_call click -> False")
-        return False
+        finally:
+            self._call_action_depth = max(0, self._call_action_depth - 1)
 
     async def set_muted(self, muted: bool) -> bool:
         # Click mute toggle if button label does not match desired state
@@ -1253,6 +1307,8 @@ class PlaywrightWhatsAppController:
         """Drive WhatsApp Web's 'Link with phone number' flow and return the 8-char code."""
         if not self._cdp_connected or self._page is None:
             raise RuntimeError("WhatsApp browser is not connected")
+        if self._link_state == WhatsAppLinkState.LINKED:
+            raise RuntimeError("WhatsApp is already linked")
 
         async with self._nav_lock:
             base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
@@ -1383,17 +1439,25 @@ class PlaywrightWhatsAppController:
             await asyncio.sleep(poll_interval_sec)
 
     async def _first_visible(self, selectors: tuple[str, ...], *, timeout_ms: int = 1000) -> Any:
+        """Wait up to ``timeout_ms`` for any Playwright selector (including :has-text) to appear.
+
+        Note: Playwright's ``locator.is_visible(timeout=...)`` ignores its timeout argument,
+        so we poll across all fallback selectors against a real shared deadline.
+        """
         if self._page is None or not selectors:
             return None
-        per_selector = max(100, timeout_ms // max(1, len(selectors)))
-        for sel in selectors:
-            try:
-                locator = self._page.locator(sel).first
-                if await locator.is_visible(timeout=per_selector):
-                    return locator
-            except Exception:
-                continue
-        return None
+        deadline = asyncio.get_running_loop().time() + max(0.0, timeout_ms / 1000.0)
+        while True:
+            for sel in selectors:
+                try:
+                    locator = self._page.locator(sel).first
+                    if await locator.is_visible():
+                        return locator
+                except Exception:
+                    continue
+            if asyncio.get_running_loop().time() >= deadline:
+                return None
+            await asyncio.sleep(0.08)
 
     def _record_selector_warning(self, name: str) -> None:
         msg = f"Selector group '{name}' did not match live WhatsApp Web DOM"

@@ -1,20 +1,28 @@
 #!/usr/bin/env bash
-# Reproducible, fast, idempotent installer for Raspberry Pi OS Lite (64-bit, Trixie/Bookworm)
+# Reproducible, fast, idempotent installer for Raspberry Pi OS Lite (64-bit, Debian 13 Trixie)
 # with a directly connected Grandstream HT801 v2 ATA over Ethernet (eth0).
 # Run on the Pi as root: sudo bash install/install.sh [--clean] [--upgrade-apt]
 set -euo pipefail
 
 CLEAN_INSTALL=0
 UPGRADE_APT=0
+SKIP_OS_CHECK=0
+TARGET_HOSTNAME="whatsapp-phone"
+TARGET_TIMEZONE="Europe/Dublin"
+TARGET_WIFI_COUNTRY="IE"
 
 usage() {
   cat <<'EOF'
 Usage: sudo bash install/install.sh [OPTIONS]
 
 Options:
-  --clean        Wipe and rebuild the release directory, virtualenv, and native binary
-  --upgrade-apt  Run apt-get update/install even if all required packages are already installed
-  -h, --help     Show this help message
+  --clean                  Wipe and rebuild the release directory, virtualenv, and native binary
+  --upgrade-apt            Run apt-get update/install even if all required packages are already installed
+  --timezone TZ            System timezone (default: Europe/Dublin)
+  --wifi-country CC        2-letter Wi-Fi regulatory domain (default: IE)
+  --hostname NAME          Device mDNS hostname (default: whatsapp-phone)
+  --skip-os-check          Bypass the Debian 13 (Trixie) arm64 OS check
+  -h, --help               Show this help message
 EOF
 }
 
@@ -27,6 +35,22 @@ while [[ $# -gt 0 ]]; do
     --upgrade-apt)
       UPGRADE_APT=1
       shift
+      ;;
+    --skip-os-check)
+      SKIP_OS_CHECK=1
+      shift
+      ;;
+    --timezone)
+      TARGET_TIMEZONE="$2"
+      shift 2
+      ;;
+    --wifi-country)
+      TARGET_WIFI_COUNTRY="$2"
+      shift 2
+      ;;
+    --hostname)
+      TARGET_HOSTNAME="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -43,6 +67,21 @@ done
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root: sudo bash $0" >&2
   exit 1
+fi
+
+if [[ "${SKIP_OS_CHECK}" -eq 0 ]]; then
+  ARCH="$(uname -m 2>/dev/null || true)"
+  OS_CODENAME=""
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    OS_CODENAME="$(. /etc/os-release && echo "${VERSION_CODENAME:-}")"
+  fi
+  if [[ "${ARCH}" != "aarch64" || "${OS_CODENAME}" != "trixie" ]]; then
+    echo "ERROR: whatsapp-phone requires Raspberry Pi OS Lite (64-bit) — Debian 13 (Trixie)." >&2
+    echo "Detected: arch=${ARCH:-unknown}, codename=${OS_CODENAME:-unknown}." >&2
+    echo "Flash Raspberry Pi OS Lite (64-bit) Trixie, or pass --skip-os-check to override." >&2
+    exit 1
+  fi
 fi
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -83,26 +122,27 @@ install_file_if_changed() {
 
 chown_if_needed() {
   local owner="$1" group="$2" target="$3"
-  find "${target}" \( ! -user "${owner}" -o ! -group "${group}" \) -exec chown "${owner}:${group}" {} +
+  # Use chown -h so symlinks (e.g. inside Python venvs) NEVER alter target system binaries!
+  find "${target}" \( ! -user "${owner}" -o ! -group "${group}" \) -exec chown -h "${owner}:${group}" {} +
 }
 
 echo "=== Installing whatsapp-phone v${VERSION} (Grandstream HT801 v2) ==="
 
-# 1. Hostname, timezone (Ireland), Wi-Fi regulatory domain (IE)
-if [[ "$(hostname 2>/dev/null || true)" != "whatsapp-phone" ]]; then
-  hostnamectl set-hostname whatsapp-phone || true
+# 1. Hostname, timezone, and Wi-Fi regulatory domain
+if [[ "$(hostname 2>/dev/null || true)" != "${TARGET_HOSTNAME}" ]]; then
+  hostnamectl set-hostname "${TARGET_HOSTNAME}" || true
 fi
-if [[ "$(timedatectl show -p Timezone --value 2>/dev/null || true)" != "Europe/Dublin" ]]; then
-  timedatectl set-timezone Europe/Dublin || true
+if [[ "$(timedatectl show -p Timezone --value 2>/dev/null || true)" != "${TARGET_TIMEZONE}" ]]; then
+  timedatectl set-timezone "${TARGET_TIMEZONE}" || true
 fi
 if command -v raspi-config >/dev/null 2>&1; then
   CURRENT_WIFI_COUNTRY="$(raspi-config nonint get_wifi_country 2>/dev/null || true)"
-  if [[ "${CURRENT_WIFI_COUNTRY}" != "IE" ]]; then
-    raspi-config nonint do_wifi_country IE || true
+  if [[ "${CURRENT_WIFI_COUNTRY}" != "${TARGET_WIFI_COUNTRY}" ]]; then
+    raspi-config nonint do_wifi_country "${TARGET_WIFI_COUNTRY}" || true
   fi
 fi
 
-# 2. System packages (Pi OS Lite 64-bit Trixie / Bookworm)
+# 2. System packages (Raspberry Pi OS Lite 64-bit, Debian 13 Trixie)
 export DEBIAN_FRONTEND=noninteractive
 REQUIRED_PKGS=(
   python3 python3-venv python3-pip
@@ -328,7 +368,10 @@ else
   echo "Python virtualenv and package are up to date; skipping pip install."
 fi
 
-chown_if_needed "${APP_USER}" "${APP_USER}" "${RELEASE_DIR}"
+# Keep immutable release code & .venv root-owned (readable/executable by whatsapp-phone)
+# because root services (updater & wifi-watchdog) execute from /opt/whatsapp-phone/current.
+chown_if_needed root root "${RELEASE_DIR}"
+chmod -R a+rX "${RELEASE_DIR}"
 
 # Atomic symlink swap to /opt/whatsapp-phone/current
 if [[ "${PREV_CURRENT}" != "${RELEASE_DIR}" ]]; then
@@ -336,7 +379,12 @@ if [[ "${PREV_CURRENT}" != "${RELEASE_DIR}" ]]; then
   mv -Tf "${INSTALL_ROOT}/.current.next" "${INSTALL_ROOT}/current"
 fi
 
-# 6. Install PipeWire, WirePlumber, dnsmasq (AP + ATA), Avahi, Journald, NetworkManager, and Watchdog configs
+# 6. Install PipeWire, WirePlumber, Chromium policy, dnsmasq (AP + ATA), Avahi, Journald, NetworkManager, and Watchdog configs
+if install_file_if_changed 644 \
+  "${REPO_ROOT}/install/config/chromium/policies/managed/whatsapp-phone.json" \
+  /etc/chromium/policies/managed/whatsapp-phone.json; then
+  BROWSER_CHANGED=1
+fi
 if install_file_if_changed 644 \
   "${REPO_ROOT}/install/config/pipewire/51-whatsapp-phone-audio.conf" \
   /etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf; then
@@ -446,11 +494,10 @@ if command -v nmcli >/dev/null 2>&1; then
   fi
 fi
 
-# 8. Configure zram compressed RAM swap only when OS hasn't already configured zram
-if swapon --show 2>/dev/null | grep -qi zram; then
-  echo "Native zram swap already active; skipping zramswap.service."
-  if systemctl is-enabled --quiet zramswap.service 2>/dev/null \
-     || systemctl is-active --quiet zramswap.service 2>/dev/null; then
+# 8. Configure zram compressed RAM swap only when OS hasn't already configured native zram (e.g. rpi-swap)
+if swapon --show 2>/dev/null | grep -qi zram && ! systemctl is-active --quiet zramswap.service 2>/dev/null; then
+  echo "Native OS zram swap already active; skipping zramswap.service."
+  if systemctl is-enabled --quiet zramswap.service 2>/dev/null; then
     systemctl disable --now zramswap.service 2>/dev/null || true
   fi
 elif [[ -f /etc/default/zramswap ]]; then
@@ -586,6 +633,19 @@ fi
 
 if [[ "${#SERVICES_TO_RESTART[@]}" -eq 0 && "${#UNITS_TO_START[@]}" -eq 0 ]]; then
   echo "All services already up to date and running; no restarts needed."
+fi
+
+FAILED_UNITS=()
+for unit in "${ENABLED_UNITS[@]}"; do
+  if ! systemctl is-active --quiet "${unit}" 2>/dev/null; then
+    FAILED_UNITS+=("${unit}")
+  fi
+done
+if [[ "${#FAILED_UNITS[@]}" -gt 0 ]]; then
+  echo "" >&2
+  echo "WARNING: The following units are not active after installation: ${FAILED_UNITS[*]}" >&2
+  echo "Inspect logs with: journalctl -u <unit> -n 50 --no-pager" >&2
+  exit 1
 fi
 
 echo ""

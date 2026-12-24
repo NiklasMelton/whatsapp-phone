@@ -41,6 +41,10 @@ PROMPTS: dict[str, str] = {
         "Wi-Fi setup mode has started. On your mobile phone, connect to WhatsApp Phone Setup."
     ),
     "invalid_number": "That number could not be dialed. Please check the number and try again.",
+    "emergency_not_supported": (
+        "Emergency numbers cannot be called on this WhatsApp phone. "
+        "Please hang up and use a mobile phone or standard landline."
+    ),
     "ready": "WhatsApp Phone is connected and ready.",
 }
 
@@ -52,6 +56,7 @@ PROMPT_TONES: dict[str, str] = {
     "no_internet": "sad",
     "call_failed": "sad",
     "invalid_number": "sad",
+    "emergency_not_supported": "sad",
     "wifi_setup_started": "neutral",
     "ready": "neutral",
 }

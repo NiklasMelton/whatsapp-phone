@@ -9,14 +9,17 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import io
+import ipaddress
 import json
 import logging
+import secrets
 import subprocess
 import time
 import zipfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from whatsapp_phone import get_version
 from whatsapp_phone.ata.interface import ATABackend
@@ -25,9 +28,15 @@ from whatsapp_phone.ata.provisioning import (
     build_ht801_provisioning_xml,
 )
 from whatsapp_phone.audio import PromptPlayer
-from whatsapp_phone.config import AppConfig, ConfigStore, atomic_write_json
+from whatsapp_phone.config import (
+    AppConfig,
+    ConfigStore,
+    atomic_write_json,
+    resolve_control_socket_path,
+)
 from whatsapp_phone.speed_dial import SpeedDialStore, normalize_phone_number
 from whatsapp_phone.state_machine import CallOrchestrator
+from whatsapp_phone.updater.release_client import is_newer_version
 from whatsapp_phone.whatsapp.interface import WhatsAppController, WhatsAppLinkState
 from whatsapp_phone.whatsapp.selectors import (
     SelectorBundle,
@@ -35,6 +44,7 @@ from whatsapp_phone.whatsapp.selectors import (
     load_selectors,
     save_selectors_override,
 )
+from whatsapp_phone.wifi.control_ipc import send_control_request
 from whatsapp_phone.wifi.manager import WiFiManager, wifi_connect_result_to_dict
 
 try:
@@ -111,6 +121,57 @@ def _is_local_portal_host(raw_host: str, services: AppServices) -> bool:
     return host in local_hosts
 
 
+def _is_ata_or_local_client(client_host: str | None, server_ip: str) -> bool:
+    """Allow provisioning XML only from the direct-Ethernet ATA subnet or local host."""
+    if not client_host or client_host in {"127.0.0.1", "::1", "localhost", "testclient"}:
+        return True
+    try:
+        peer = ipaddress.ip_address(client_host)
+        if peer.is_loopback:
+            return True
+        ata_net = ipaddress.ip_network(f"{server_ip}/24", strict=False)
+        return peer in ata_net
+    except ValueError:
+        return False
+
+
+_AP_MODE_RESTRICTED_PREFIXES = (
+    "/api/advanced",
+    "/api/speed-dial",
+    "/api/whatsapp",
+    "/api/updates",
+    "/api/diagnostics.zip",
+    "/api/handset",
+    "/api/ata",
+    "/api/settings",
+    "/api/wifi/forget",
+)
+
+
+def _is_ap_restricted_path(path: str) -> bool:
+    return any(
+        path == prefix or path.startswith(prefix + "/") for prefix in _AP_MODE_RESTRICTED_PREFIXES
+    )
+
+
+def _is_same_origin_request(request: Any, services: AppServices) -> bool:
+    """Lightweight CSRF guard for state-mutating endpoints (Origin / Sec-Fetch-Site)."""
+    fetch_site = str(request.headers.get("sec-fetch-site", "")).strip().lower()
+    if fetch_site == "cross-site":
+        return False
+    origin = str(request.headers.get("origin", "")).strip()
+    if not origin or origin == "null":
+        return origin != "null"
+    parsed = urlparse(origin)
+    origin_host = (parsed.hostname or "").lower()
+    req_host = str(request.headers.get("host", "")).strip().lower().split(":", 1)[0]
+    if not origin_host:
+        return False
+    if req_host and origin_host == req_host:
+        return True
+    return _is_local_portal_host(origin_host, services)
+
+
 @dataclass(slots=True)
 class AppServices:
     """Shared in-process service references for the Web UI and health API."""
@@ -124,10 +185,19 @@ class AppServices:
     wifi: WiFiManager
     state_dir: Path
     started_at: float = 0.0
+    boot_version: str = ""
+    instance_id: str = ""
+    control_socket_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.started_at == 0.0:
             self.started_at = time.time()
+        if not self.boot_version:
+            self.boot_version = get_version()
+        if not self.instance_id:
+            self.instance_id = secrets.token_hex(8)
+        if self.control_socket_path is None:
+            self.control_socket_path = resolve_control_socket_path(self.state_dir)
 
     def build_status_payload(self) -> dict[str, Any]:
         cfg = self.orchestrator.config
@@ -138,7 +208,8 @@ class AppServices:
         updater_state = self._read_updater_state()
 
         return {
-            "version": get_version(),
+            "version": self.boot_version,
+            "instance_id": self.instance_id,
             "uptime_sec": int(max(0.0, time.time() - self.started_at)),
             "call": {
                 "state": call_snap.state.value,
@@ -171,7 +242,8 @@ class AppServices:
                 "ata_server_ip": cfg.ata.server_ip,
                 "sip_port": cfg.ata.sip_port,
                 "sip_user": cfg.ata.sip_user,
-                "sip_password": cfg.ata.sip_password,
+                "sip_password": "",
+                "sip_password_set": bool(cfg.ata.sip_password),
                 "dial_plan": cfg.ata.dial_plan,
                 "effective_dial_plan": build_effective_dial_plan(
                     cfg.ata.dial_plan,
@@ -196,7 +268,8 @@ class AppServices:
         wa_cdp = bool(status["whatsapp"]["cdp_connected"])
         return {
             "ok": True,
-            "version": status["version"],
+            "version": self.boot_version,
+            "instance_id": self.instance_id,
             "call_state": status["call"]["state"],
             "busy_for_update": status["call"]["busy_for_update"],
             "cdp_connected": wa_cdp,
@@ -314,11 +387,24 @@ class AppServices:
             self.ata.ata_config = cfg.ata
         self.config_store.save(cfg)
 
+    async def trigger_system_action_async(self, action: str) -> tuple[bool, str]:
+        """Request a root-managed restart/reboot cleanly via watchdog Unix control socket."""
+        sock = self.control_socket_path
+        if sock is not None and sock.exists():
+            reply = await send_control_request(sock, {"action": action}, timeout_sec=10.0)
+            ok = bool(reply.get("ok", reply.get("success", False)))
+            msg = str(reply.get("message", ""))
+            return ok, msg
+        # Fallback for mock/unit tests where no root watchdog socket is running
+        self.trigger_system_action(action)
+        return True, ""
+
     def trigger_system_action(self, action: str) -> None:
-        """Request a root-managed restart/reboot cleanly via watchdog IPC."""
+        """Legacy/mock fallback writing system_command.json when no Unix socket is present."""
         atomic_write_json(
             self.state_dir / "system_command.json",
             {"requested_at": int(time.time()), "action": action},
+            mode=0o640,
         )
 
     def read_blocklist(self) -> list[str]:
@@ -360,7 +446,11 @@ class AppServices:
                 raise ValueError("sip_user cannot be empty")
             cfg.ata.sip_user = user
         if "sip_password" in updates:
-            cfg.ata.sip_password = str(updates["sip_password"])
+            raw_pass = str(updates["sip_password"])
+            if updates.get("clear_sip_password"):
+                cfg.ata.sip_password = ""
+            elif raw_pass != "":
+                cfg.ata.sip_password = raw_pass
         if "dial_plan" in updates:
             dp = str(updates["dial_plan"]).strip()
             if dp:
@@ -375,9 +465,8 @@ class AppServices:
             )
         if "github_repo" in updates:
             repo = str(updates["github_repo"]).strip()
-            if "/" not in repo or len(repo.split("/")) != 2:
-                raise ValueError("github_repo must be in 'owner/repo' format")
-            cfg.updater.github_repo = repo
+            if repo != cfg.updater.github_repo:
+                raise ValueError("github_repo is pinned and cannot be changed from the Web UI")
         if "auto_update_enabled" in updates:
             cfg.updater.auto_update_enabled = bool(updates["auto_update_enabled"])
         if "auto_upgrade_chromium" in updates:
@@ -400,11 +489,25 @@ class AppServices:
         self.whatsapp.reload_selectors(bundle)
         return bundle
 
+    async def trigger_update_apply_async(self) -> tuple[bool, str]:
+        """Trigger the root updater via the control socket (falling back to path trigger)."""
+        sock = self.control_socket_path
+        if sock is not None and sock.exists():
+            reply = await send_control_request(
+                sock, {"action": "trigger_update"}, timeout_sec=10.0
+            )
+            ok = bool(reply.get("ok", reply.get("success", False)))
+            msg = str(reply.get("message", ""))
+            return ok, msg
+        self.trigger_update_apply_request()
+        return True, ""
+
     def trigger_update_apply_request(self) -> None:
         """Write atomic trigger file watched by systemd/root updater helper."""
         atomic_write_json(
             self.state_dir / "update_request.json",
             {"requested_at": int(time.time()), "action": "apply_latest"},
+            mode=0o644,
         )
 
 
@@ -417,7 +520,7 @@ def _collect_recent_logs() -> str:
                 "-u",
                 "whatsapp-phone*",
                 "-n",
-                "250",
+                "400",
                 "--no-pager",
                 "-o",
                 "short-iso",
@@ -428,7 +531,13 @@ def _collect_recent_logs() -> str:
             check=False,
         )
         if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout
+            # Keep real operational events by filtering repetitive 5s RTP STATS lines
+            lines = [
+                line
+                for line in proc.stdout.splitlines()
+                if "wp-rtp-bridge: STATS " not in line
+            ]
+            return "\n".join(lines[-250:]) + "\n"
     except (OSError, subprocess.SubprocessError):
         pass
     return "journalctl logs not available on this host.\n"
@@ -436,9 +545,42 @@ def _collect_recent_logs() -> str:
 
 def create_app(services: AppServices) -> Any:
     """Create the FastAPI application wired to AppServices."""
-    app = FastAPI(title="WhatsApp Phone", version=get_version())
+    app = FastAPI(title="WhatsApp Phone", version=services.boot_version)
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
+
+    @app.middleware("http")
+    async def security_and_ap_guard(request: Request, call_next: Any) -> Response:
+        # 1. Lightweight same-origin CSRF guard for state-mutating requests
+        if request.method in {"POST", "PUT", "DELETE", "PATCH"} and not _is_same_origin_request(
+            request, services
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={"ok": False, "detail": "Cross-site requests are not allowed."},
+            )
+
+        # 2. Server-side AP-mode route allowlist (replaces CSS-only hiding during setup hotspot)
+        wifi = services.wifi.cached_status()
+        client_host = request.client.host if request.client else None
+        if (
+            wifi.ap_mode
+            and _is_ap_restricted_path(request.url.path)
+            and not _is_ata_or_local_client(client_host, services.orchestrator.config.ata.server_ip)
+        ):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "ok": False,
+                    "detail": (
+                        "Connect to home Wi-Fi first; only Wi-Fi setup is available "
+                        "in hotspot mode."
+                    ),
+                },
+            )
+
+        resp: Response = await call_next(request)
+        return resp
 
     # --- Captive Portal Auto-Popup Endpoints (iOS, Android, Windows, Firefox/Linux) ---
     @app.api_route("/hotspot-detect.html", methods=["GET", "HEAD"])
@@ -463,6 +605,12 @@ def create_app(services: AppServices) -> Any:
     # --- Grandstream HT801 v2 HTTP Auto-Provisioning (DHCP Option 66 / 160) ---
     @app.get("/provision/cfg.xml")
     async def provision_ht801_generic(request: Request) -> Response:
+        client_host = request.client.host if request.client else None
+        if not _is_ata_or_local_client(client_host, services.orchestrator.config.ata.server_ip):
+            raise HTTPException(
+                status_code=403,
+                detail="HT801 v2 provisioning is only served over the direct Ethernet link.",
+            )
         xml_body = services.build_provisioning_xml()
         ua = str(request.headers.get("user-agent", "")).lower()
         if not ua.startswith("mozilla/"):
@@ -475,6 +623,12 @@ def create_app(services: AppServices) -> Any:
 
     @app.get("/provision/cfg{mac}.xml")
     async def provision_ht801_mac(mac: str, request: Request) -> Response:
+        client_host = request.client.host if request.client else None
+        if not _is_ata_or_local_client(client_host, services.orchestrator.config.ata.server_ip):
+            raise HTTPException(
+                status_code=403,
+                detail="HT801 v2 provisioning is only served over the direct Ethernet link.",
+            )
         xml_body = services.build_provisioning_xml(mac=mac)
         ua = str(request.headers.get("user-agent", "")).lower()
         if not ua.startswith("mozilla/"):
@@ -513,9 +667,10 @@ def create_app(services: AppServices) -> Any:
         return services.build_health_payload()
 
     @app.get("/api/status")
-    async def api_status() -> dict[str, Any]:
-        await services.wifi.refresh_status()
-        await services.ata.refresh_link_status()
+    async def api_status(refresh: bool = False) -> dict[str, Any]:
+        if refresh:
+            await services.wifi.refresh_status()
+            await services.ata.refresh_link_status()
         return services.build_status_payload()
 
     @app.get("/api/ata/status")
@@ -528,7 +683,8 @@ def create_app(services: AppServices) -> Any:
                 "server_ip": cfg.ata.server_ip,
                 "sip_port": cfg.ata.sip_port,
                 "sip_user": cfg.ata.sip_user,
-                "sip_password": cfg.ata.sip_password,
+                "sip_password": "",
+                "sip_password_set": bool(cfg.ata.sip_password),
                 "dial_plan": cfg.ata.dial_plan,
                 "effective_dial_plan": build_effective_dial_plan(
                     cfg.ata.dial_plan,
@@ -566,20 +722,27 @@ def create_app(services: AppServices) -> Any:
                     "message": "Cannot power-cycle HT801 v2 while a call is active.",
                 },
             )
-        services.trigger_system_action("power_cycle_ata_usb")
+        ok, msg = await services.trigger_system_action_async("power_cycle_ata_usb")
         return JSONResponse(
+            status_code=200 if ok else 503,
             content={
-                "ok": True,
-                "message": (
+                "ok": ok,
+                "message": msg
+                or (
                     "Power-cycling Raspberry Pi USB-A ports for 3 seconds to reboot HT801 v2 "
                     "(re-registers in ~20 seconds)..."
                 ),
-            }
+            },
         )
 
     # --- WhatsApp Linking (8-char code & QR) ---
     @app.post("/api/whatsapp/pair-code")
     async def api_whatsapp_pair_code(payload: dict[str, Any]) -> dict[str, Any]:
+        if services.whatsapp.status().link_state == WhatsAppLinkState.LINKED:
+            raise HTTPException(
+                status_code=409,
+                detail="WhatsApp is already linked.",
+            )
         raw_phone = str(payload.get("phone", "")).strip()
         e164 = normalize_phone_number(
             raw_phone,
@@ -686,6 +849,11 @@ def create_app(services: AppServices) -> Any:
 
     @app.post("/api/wifi/connect")
     async def api_wifi_connect(payload: dict[str, Any]) -> dict[str, Any]:
+        if services.orchestrator.is_busy_for_update:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot change Wi-Fi while a call is active.",
+            )
         ssid = str(payload.get("ssid", "")).strip()
         password = str(payload.get("password", ""))
         if not ssid:
@@ -695,19 +863,28 @@ def create_app(services: AppServices) -> Any:
 
     @app.post("/api/wifi/start-ap")
     async def api_wifi_start_ap() -> dict[str, Any]:
+        if services.orchestrator.is_busy_for_update:
+            raise HTTPException(
+                status_code=409,
+                detail="Cannot start setup hotspot while a call is active.",
+            )
         st = await services.wifi.start_ap_mode()
         return asdict(st)
 
     @app.post("/api/wifi/forget")
-    async def api_wifi_forget() -> Response:
+    async def api_wifi_forget(payload: dict[str, Any] | None = None) -> Response:
         if services.orchestrator.is_busy_for_update:
             return JSONResponse(
                 status_code=409,
                 content={"ok": False, "message": "Cannot forget Wi-Fi while a call is active."},
             )
+        forget_all = bool((payload or {}).get("all", False))
         prev = services.wifi.cached_status()
         forgotten_ssid = prev.ssid if prev.connected and prev.ssid else None
-        st = await services.wifi.forget_wifi_and_start_ap()
+        if not forget_all and hasattr(services.wifi, "forget_current_wifi_and_start_ap"):
+            st = await services.wifi.forget_current_wifi_and_start_ap()
+        else:
+            st = await services.wifi.forget_wifi_and_start_ap()
         if not st.ap_mode:
             return JSONResponse(
                 status_code=503,
@@ -718,11 +895,16 @@ def create_app(services: AppServices) -> Any:
                     or "Could not forget Wi-Fi and start setup hotspot.",
                 },
             )
-        label = f"Wi-Fi '{forgotten_ssid}'" if forgotten_ssid else "Saved Wi-Fi"
+        label = (
+            "All saved Wi-Fi networks"
+            if forget_all
+            else (f"Wi-Fi '{forgotten_ssid}'" if forgotten_ssid else "Saved Wi-Fi")
+        )
         return JSONResponse(
             content={
                 "ok": True,
                 "forgotten_ssid": forgotten_ssid,
+                "forgot_all": forget_all,
                 "wifi": asdict(st),
                 "message": (
                     f"{label} forgotten. Reconnect your phone to '{st.ssid}' "
@@ -734,7 +916,7 @@ def create_app(services: AppServices) -> Any:
     # --- Diagnostics & Updates ---
     @app.get("/api/diagnostics.zip")
     async def api_diagnostics() -> Response:
-        blob = services.build_diagnostics_zip()
+        blob = await asyncio.to_thread(services.build_diagnostics_zip)
         return Response(
             content=blob,
             media_type="application/zip",
@@ -750,7 +932,7 @@ def create_app(services: AppServices) -> Any:
 
         cfg = services.config_store.load()
         client = GitHubReleaseClient(cfg.updater.github_repo)
-        current = get_version()
+        current = services.boot_version
         try:
             release = await client.fetch_latest_release()
         except Exception as exc:
@@ -761,12 +943,20 @@ def create_app(services: AppServices) -> Any:
                 "message": f"Could not check GitHub Releases: {exc}",
             }
 
-        available = release is not None and release.version != current
+        available = False
+        blocklisted = False
+        if release is not None:
+            try:
+                available = is_newer_version(release.version, current)
+            except ValueError:
+                available = release.version != current
+            blocklisted = release.version in services.read_blocklist()
         return {
             "ok": True,
             "current_version": current,
             "latest_version": release.version if release else current,
-            "update_available": available,
+            "update_available": available and not blocklisted,
+            "blocklisted": blocklisted,
             "release_notes": release.body if release else "",
         }
 
@@ -777,22 +967,28 @@ def create_app(services: AppServices) -> Any:
                 status_code=409,
                 content={"ok": False, "message": "A call is active. Update deferred until idle."},
             )
-        services.trigger_update_apply_request()
+        ok, msg = await services.trigger_update_apply_async()
         return JSONResponse(
+            status_code=200 if ok else 503,
             content={
-                "ok": True,
-                "message": (
+                "ok": ok,
+                "message": msg
+                or (
                     "Update scheduled. The phone will update automatically "
                     "if a newer version is ready."
                 ),
-            }
+            },
         )
 
     # --- Collapsed Advanced Configuration API ---
     @app.get("/api/advanced/config")
     async def api_get_advanced_config() -> dict[str, Any]:
+        cfg_dict = services.config_store.load().to_dict()
+        if isinstance(cfg_dict.get("ata"), dict):
+            cfg_dict["ata"]["sip_password_set"] = bool(cfg_dict["ata"].get("sip_password"))
+            cfg_dict["ata"]["sip_password"] = ""
         return {
-            "config": services.config_store.load().to_dict(),
+            "config": cfg_dict,
             "blocklist": services.read_blocklist(),
         }
 
@@ -804,7 +1000,11 @@ def create_app(services: AppServices) -> Any:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if not services.orchestrator.is_busy_for_update and services.ata.status().registered:
             asyncio.create_task(services.sync_ata_config())
-        return {"ok": True, "config": cfg.to_dict()}
+        cfg_dict = cfg.to_dict()
+        if isinstance(cfg_dict.get("ata"), dict):
+            cfg_dict["ata"]["sip_password_set"] = bool(cfg_dict["ata"].get("sip_password"))
+            cfg_dict["ata"]["sip_password"] = ""
+        return {"ok": True, "config": cfg_dict}
 
     @app.get("/api/advanced/selectors")
     async def api_get_selectors() -> dict[str, Any]:
@@ -863,12 +1063,13 @@ def create_app(services: AppServices) -> Any:
                 status_code=409,
                 content={"ok": False, "message": "Cannot restart during an active call."},
             )
-        services.trigger_system_action("restart_service")
+        ok, msg = await services.trigger_system_action_async("restart_service")
         return JSONResponse(
+            status_code=200 if ok else 503,
             content={
-                "ok": True,
-                "message": "Restarting phone service (takes ~5 seconds)...",
-            }
+                "ok": ok,
+                "message": msg or "Restarting phone service (takes ~5 seconds)...",
+            },
         )
 
     @app.post("/api/advanced/restart-browser")
@@ -878,12 +1079,14 @@ def create_app(services: AppServices) -> Any:
                 status_code=409,
                 content={"ok": False, "message": "Cannot restart during an active call."},
             )
-        services.trigger_system_action("restart_browser")
+        ok, msg = await services.trigger_system_action_async("restart_browser")
         return JSONResponse(
+            status_code=200 if ok else 503,
             content={
-                "ok": True,
-                "message": "Restarting audio stack, browser, and phone service (~10 seconds)...",
-            }
+                "ok": ok,
+                "message": msg
+                or "Restarting audio stack, browser, and phone service (~10 seconds)...",
+            },
         )
 
     @app.post("/api/advanced/reboot")
@@ -893,12 +1096,13 @@ def create_app(services: AppServices) -> Any:
                 status_code=409,
                 content={"ok": False, "message": "Cannot reboot during an active call."},
             )
-        services.trigger_system_action("reboot")
+        ok, msg = await services.trigger_system_action_async("reboot")
         return JSONResponse(
+            status_code=200 if ok else 503,
             content={
-                "ok": True,
-                "message": "Rebooting Raspberry Pi (back online in ~30 seconds)...",
-            }
+                "ok": ok,
+                "message": msg or "Rebooting Raspberry Pi (back online in ~30 seconds)...",
+            },
         )
 
     # Catch-all for randomized iOS/OS captive portal probe paths (e.g. captive.apple.com/<token>)

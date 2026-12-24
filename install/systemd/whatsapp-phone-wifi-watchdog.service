@@ -6,7 +6,10 @@ Wants=NetworkManager.service
 [Service]
 Type=simple
 User=root
+RuntimeDirectory=whatsapp-phone-control
+RuntimeDirectoryMode=0750
 Environment=WHATSAPP_PHONE_STATE_DIR=/var/lib/whatsapp-phone
+Environment=WHATSAPP_PHONE_CONTROL_SOCKET=/run/whatsapp-phone-control/control.sock
 ExecStart=/opt/whatsapp-phone/current/.venv/bin/whatsapp-phone-wifi-watchdog
 Restart=always
 RestartSec=5

@@ -18,6 +18,7 @@ class DialKind(StrEnum):
     SPEED_DIAL = "speed_dial"
     SERVICE_STATUS = "service_status"  # *0# -> speak device status & IP
     SERVICE_WIFI_SETUP = "service_wifi_setup"  # **999# -> start Wi-Fi setup AP
+    EMERGENCY = "emergency"  # 911 / 112 / 999 -> explicit spoken warning
     INVALID = "invalid"
 
 
@@ -51,6 +52,12 @@ _SERVICE_CODES: dict[str, DialKind] = {
     "**999#": DialKind.SERVICE_WIFI_SETUP,
     "**999": DialKind.SERVICE_WIFI_SETUP,
 }
+
+# Standard emergency numbers reserved across US/UK/EU so they never get shadowed
+# by speed dial shortcuts or silently fail with a generic invalid-number prompt.
+_EMERGENCY_NUMBERS: frozenset[str] = frozenset({"911", "112", "999"})
+
+_SMART_US_UK_IE_COUNTRY_CODES: frozenset[str] = frozenset({"1", "44", "353"})
 
 # Country codes that drop their national trunk '0' in E.164 (excludes countries like Italy +39
 # where landlines legitimately retain a leading '0' after the country code).
@@ -122,6 +129,9 @@ def normalize_phone_number(
       - Otherwise uses ``default_country_code`` for national trunk '0' or bare local numbers.
     """
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
+    # Only apply US/UK/IE smart local heuristics when the configured country is US, UK, or IE
+    # so users in other countries (e.g. +49, +33, +91) never have local numbers hijacked.
+    use_smart = smart_us_uk_ie and cc_digits in _SMART_US_UK_IE_COUNTRY_CODES
 
     cleaned = _strip_invisible_format_chars(raw).strip()
     # Handsets / ATAs may append ';' or '#' as a send terminator
@@ -143,32 +153,32 @@ def normalize_phone_number(
     elif digits.startswith("00") and len(digits) > 4:
         candidate = digits[2:]
     elif (
-        smart_us_uk_ie
+        use_smart
         and digits.startswith("011")
         and len(digits) == 11
         and digits[3] in "345678"
     ):
         # UK 011x cities (Leeds 0113 .. Reading 0118) are 11 digits
         candidate = "44" + digits[1:]
-    elif (cc_digits == "1" or smart_us_uk_ie) and digits.startswith("011") and len(digits) > 6:
+    elif (cc_digits == "1" or use_smart) and digits.startswith("011") and len(digits) > 6:
         candidate = digits[3:]
-    elif smart_us_uk_ie and len(digits) == 10 and digits[0] in "23456789":
+    elif use_smart and len(digits) == 10 and digits[0] in "23456789":
         candidate = "1" + digits
-    elif smart_us_uk_ie and len(digits) == 11 and digits[0] == "1" and digits[1] in "23456789":
+    elif use_smart and len(digits) == 11 and digits[0] == "1" and digits[1] in "23456789":
         candidate = digits
     elif (
-        smart_us_uk_ie
+        use_smart
         and len(digits) == 10
         and digits.startswith("08")
         and digits[2] in "35679"
     ):
         candidate = "353" + digits[1:]
-    elif smart_us_uk_ie and (
+    elif use_smart and (
         (len(digits) == 11 and digits[:2] in {"01", "02", "03", "07"})
         or (len(digits) == 10 and digits.startswith("01"))
     ):
         candidate = "44" + digits[1:]
-    elif smart_us_uk_ie and digits.startswith("0") and 8 <= len(digits) <= 10:
+    elif use_smart and digits.startswith("0") and 8 <= len(digits) <= 10:
         candidate = "353" + digits.lstrip("0")
     elif digits.startswith("0") and len(digits) >= 7:
         # Strip national trunk prefix '0' (e.g. Irish 0871234567 -> 353871234567)
@@ -233,6 +243,10 @@ class SpeedDialStore:
         clean_key = re.sub(r"\D", "", key.strip())
         if not clean_key or len(clean_key) > 4:
             raise ValueError("Speed dial key must be 1 to 4 digits (e.g. '1' or '12').")
+        if clean_key in _EMERGENCY_NUMBERS:
+            raise ValueError(
+                f"Emergency number '{clean_key}' cannot be assigned as a speed dial shortcut."
+            )
         normalized = normalize_phone_number(
             phone,
             default_country_code=default_country_code,
@@ -311,6 +325,13 @@ def resolve_dial_input(
         return DialResolution(kind=service_kind, raw_input=raw_digits)
 
     key_candidate = cleaned.rstrip("#")
+    if key_candidate in _EMERGENCY_NUMBERS:
+        return DialResolution(
+            kind=DialKind.EMERGENCY,
+            raw_input=raw_digits,
+            reason="Emergency numbers (911, 112, 999) are not supported on WhatsApp Phone.",
+        )
+
     if key_candidate.isdigit():
         entry = speed_dial.lookup_by_key(key_candidate)
         if entry is not None:

@@ -88,6 +88,23 @@ def test_updater_runs_infra_upgrade_when_app_up_to_date_and_idle(tmp_path: Path)
         async def _idle_health() -> dict[str, Any]:
             return {"ok": True, "version": "0.1.0", "call_state": "idle", "busy_for_update": False}
 
+        # By default (auto_upgrade_chromium=False), up_to_date skips rolling apt upgrades
+        updater_default = AtomicUpdater(
+            install_root=install_root,
+            state_dir=state_dir,
+            release_client=_NoNewRelease(),
+            health_checker=_idle_health,
+            infra_applier=_fake_infra,
+        )
+        outcome_default = await updater_default.check_and_apply()
+        assert outcome_default.status == "up_to_date"
+        assert infra_calls == []
+
+        # When auto_upgrade_chromium is explicitly enabled, up_to_date runs infra_applier
+        cfg_store = ConfigStore(state_dir)
+        cfg = cfg_store.load()
+        cfg.updater.auto_upgrade_chromium = True
+        cfg_store.save(cfg)
         updater = AtomicUpdater(
             install_root=install_root,
             state_dir=state_dir,

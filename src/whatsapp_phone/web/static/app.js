@@ -25,6 +25,8 @@
   let currentWifi = { connected: !wifiOnlyMode, ap_mode: false, ssid: null, ip_address: null };
   let wifiApSsid = "WhatsAppPhone-Setup";
   let wifiApIp = "192.168.4.1";
+  let wifiHostname = "whatsapp-phone";
+  let consecutivePollFailures = 0;
 
   function loadQrNow() {
     if (waIsLinked) return;
@@ -122,6 +124,7 @@
     const w = wifi || {};
     if (settings && settings.ap_ssid) wifiApSsid = settings.ap_ssid;
     if (settings && settings.ap_ip) wifiApIp = settings.ap_ip;
+    if (settings && settings.hostname) wifiHostname = settings.hostname;
     currentWifi = {
       connected: Boolean(w.connected),
       ap_mode: Boolean(w.ap_mode),
@@ -178,9 +181,12 @@
   }
 
   // Live Status Polling
-  async function refreshStatus() {
+  async function refreshStatus(forceRefresh = false) {
     try {
-      const s = await api("/api/status");
+      const s = await api(forceRefresh ? "/api/status?refresh=true" : "/api/status");
+      consecutivePollFailures = 0;
+      const connWarn = $("connection-warn");
+      if (connWarn) connWarn.classList.add("hidden");
       $("version-badge").textContent = "v" + s.version;
 
       renderWifiStatus(s.wifi || {}, s.settings || {});
@@ -216,7 +222,19 @@
         warnBox.classList.add("hidden");
       }
       if ($("adv-sel-source")) $("adv-sel-source").textContent = s.whatsapp.selector_source || "bundled";
-    } catch (_) {}
+
+      const updLast = $("updater-last-status");
+      if (updLast && s.updater && s.updater.status && s.updater.status !== "idle") {
+        const msg = s.updater.message || s.updater.status;
+        updLast.textContent = `Last update check (${s.updater.status}): ${msg}`;
+      }
+    } catch (_) {
+      consecutivePollFailures += 1;
+      const connWarn = $("connection-warn");
+      if (connWarn && consecutivePollFailures >= 2) {
+        connWarn.classList.remove("hidden");
+      }
+    }
   }
 
   $("btn-ata-refresh").addEventListener("click", async () => {
@@ -245,21 +263,36 @@
       entries.forEach((e) => {
         const div = document.createElement("div");
         div.className = "list-item";
-        div.innerHTML = `
-          <div>
-            <span class="sd-key-pill">${e.key}</span>
-            <strong>${e.name}</strong>
-            <div class="stat-sub">${e.phone}</div>
-          </div>
-          <button class="btn danger" data-del="${e.key}">Remove</button>
-        `;
-        list.appendChild(div);
-      });
-      list.querySelectorAll("[data-del]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          await api("/api/speed-dial/" + encodeURIComponent(btn.dataset.del), { method: "DELETE" });
+
+        const info = document.createElement("div");
+        const pill = document.createElement("span");
+        pill.className = "sd-key-pill";
+        pill.textContent = String(e.key || "");
+
+        const strong = document.createElement("strong");
+        strong.textContent = " " + String(e.name || "");
+
+        const phoneEl = document.createElement("div");
+        phoneEl.className = "stat-sub";
+        phoneEl.textContent = String(e.phone || "");
+
+        info.appendChild(pill);
+        info.appendChild(strong);
+        info.appendChild(phoneEl);
+
+        const delBtn = document.createElement("button");
+        delBtn.className = "btn danger";
+        delBtn.type = "button";
+        delBtn.dataset.del = String(e.key || "");
+        delBtn.textContent = "Remove";
+        delBtn.addEventListener("click", async () => {
+          await api("/api/speed-dial/" + encodeURIComponent(delBtn.dataset.del), { method: "DELETE" });
           loadSpeedDial();
         });
+
+        div.appendChild(info);
+        div.appendChild(delBtn);
+        list.appendChild(div);
       });
     } catch (_) {}
   }
@@ -352,10 +385,12 @@
   });
 
   // Wi-Fi
-  async function forgetWifiNetwork(msgEl, triggerBtn) {
-    const ssidLabel = currentWifi.connected && currentWifi.ssid
-      ? `"${currentWifi.ssid}"`
-      : "the saved Wi-Fi network";
+  async function forgetWifiNetwork(msgEl, triggerBtn, forgetAll = false) {
+    const ssidLabel = forgetAll
+      ? "ALL saved Wi-Fi networks"
+      : (currentWifi.connected && currentWifi.ssid
+          ? `"${currentWifi.ssid}"`
+          : "the saved Wi-Fi network");
     const promptMsg =
       `Forget ${ssidLabel} and start the ${wifiApSsid} hotspot? ` +
       `You will disconnect from this page and need to join the ${wifiApSsid} Wi-Fi network.`;
@@ -364,12 +399,15 @@
     if (triggerBtn) triggerBtn.disabled = true;
     msgEl.textContent = `Forgetting ${ssidLabel} and starting setup hotspot...`;
     try {
-      const res = await api("/api/wifi/forget", { method: "POST" });
+      const res = await api("/api/wifi/forget", {
+        method: "POST",
+        body: JSON.stringify({ all: forgetAll }),
+      });
       msgEl.textContent = res.message;
       const wifiMsgEl = $("wifi-msg");
       if (wifiMsgEl && wifiMsgEl !== msgEl) wifiMsgEl.textContent = res.message;
       if (res.wifi) renderWifiStatus(res.wifi);
-      refreshStatus();
+      refreshStatus(true);
     } catch (err) {
       if (err && typeof err.status === "number") {
         msgEl.textContent = err.message;
@@ -393,7 +431,7 @@
   }
 
   $("btn-wifi-forget").addEventListener("click", () => {
-    forgetWifiNetwork($("wifi-msg"), $("btn-wifi-forget"));
+    forgetWifiNetwork($("wifi-msg"), $("btn-wifi-forget"), false);
   });
 
   $("btn-scan-wifi").addEventListener("click", async () => {
@@ -421,19 +459,30 @@
 
   $("wifi-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    $("wifi-msg").textContent = "Connecting (may take up to 30 seconds)...";
+    const targetSsid = $("wifi-ssid").value.trim();
+    const wasAp = currentWifi.ap_mode || !currentWifi.connected;
+    $("wifi-msg").textContent = `Connecting to "${targetSsid}" (may take up to 30 seconds)...`;
     try {
       const res = await api("/api/wifi/connect", {
         method: "POST",
         body: JSON.stringify({
-          ssid: $("wifi-ssid").value,
+          ssid: targetSsid,
           password: $("wifi-pass").value,
         }),
       });
       $("wifi-msg").textContent = res.message;
-      refreshStatus();
+      refreshStatus(true);
     } catch (err) {
-      $("wifi-msg").textContent = err.message;
+      if (err && typeof err.status === "number") {
+        $("wifi-msg").textContent = err.message;
+      } else if (wasAp) {
+        // Switching off the setup hotspot disconnects this browser session as expected
+        $("wifi-msg").textContent =
+          `Switching to "${targetSsid}"! Reconnect your phone to "${targetSsid}" and open http://${wifiHostname}.local (if the password was wrong, "${wifiApSsid}" will reappear automatically in ~30 seconds).`;
+      } else {
+        $("wifi-msg").textContent =
+          `Switching Wi-Fi to "${targetSsid}"... Reconnect to "${targetSsid}" and reload http://${wifiHostname}.local.`;
+      }
     }
   });
 
@@ -444,6 +493,9 @@
       const res = await api("/api/updates/check", { method: "POST" });
       if (!res.ok) {
         $("update-msg").textContent = res.message;
+      } else if (res.blocklisted) {
+        $("update-msg").textContent = `Version v${res.latest_version} is currently blocklisted after a previous rollback (running v${res.current_version}).`;
+        $("btn-apply-update").classList.add("hidden");
       } else if (res.update_available) {
         $("update-msg").textContent = `New version v${res.latest_version} available (current: v${res.current_version}).`;
         $("btn-apply-update").classList.remove("hidden");
@@ -591,7 +643,7 @@
   });
 
   $("btn-forget-wifi").addEventListener("click", () => {
-    forgetWifiNetwork($("adv-conn-msg"), $("btn-forget-wifi"));
+    forgetWifiNetwork($("adv-conn-msg"), $("btn-forget-wifi"), true);
   });
 
   $("btn-load-selectors").addEventListener("click", loadSelectorsEditor);

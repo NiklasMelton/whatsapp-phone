@@ -27,6 +27,7 @@ class VoicePrompt(StrEnum):
     CALL_FAILED = "call_failed"
     WIFI_SETUP_STARTED = "wifi_setup_started"
     INVALID_NUMBER = "invalid_number"
+    EMERGENCY_NOT_SUPPORTED = "emergency_not_supported"
     READY = "ready"
 
 
@@ -45,6 +46,10 @@ PROMPT_FALLBACK_TEXT: dict[VoicePrompt, str] = {
         "Wi-Fi setup mode started. Connect your phone to WhatsApp Phone Setup Wi-Fi."
     ),
     VoicePrompt.INVALID_NUMBER: "That number could not be dialed. Please check and try again.",
+    VoicePrompt.EMERGENCY_NOT_SUPPORTED: (
+        "Emergency numbers cannot be dialed on this WhatsApp phone. "
+        "Please hang up and use a mobile phone or standard landline."
+    ),
     VoicePrompt.READY: "WhatsApp Phone is ready.",
 }
 
@@ -74,6 +79,10 @@ class PromptPlayer(Protocol):
         """Set PipeWire handset microphone gain (0.0 .. 1.5)."""
         ...
 
+    async def cancel_playback(self) -> None:
+        """Abort any in-progress prompt playback (e.g., on handset hangup)."""
+        ...
+
 
 class PipeWirePromptPlayer:
     """Plays offline WAV prompts and adjusts PipeWire virtual handset gain."""
@@ -88,8 +97,22 @@ class PipeWirePromptPlayer:
         self.prompts_dir = prompts_dir or (
             resolve_release_root(__file__) / "assets" / "prompts"
         )
+        self._active_proc: asyncio.subprocess.Process | None = None
+        self._cancelled: bool = False
+
+    async def cancel_playback(self) -> None:
+        self._cancelled = True
+        proc = self._active_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except TimeoutError:
+                proc.kill()
+                await proc.wait()
 
     async def play_prompt(self, prompt: VoicePrompt) -> None:
+        self._cancelled = False
         wav_path = self.prompts_dir / f"{prompt.value}.wav"
         if wav_path.is_file():
             await self._play_wav(wav_path)
@@ -98,6 +121,7 @@ class PipeWirePromptPlayer:
         await self._speak_fallback_tts(text)
 
     async def speak_status(self, status: StatusAnnouncement) -> None:
+        self._cancelled = False
         # Build sequence of WAV clips if available; fall back to offline espeak-ng
         if not status.wifi_connected:
             await self.play_prompt(VoicePrompt.NO_INTERNET)
@@ -108,10 +132,15 @@ class PipeWirePromptPlayer:
         else:
             await self.play_prompt(VoicePrompt.WHATSAPP_NOT_LINKED)
 
+        if self._cancelled:
+            return
+
         if status.ip_address:
             digits_dir = self.prompts_dir / "digits"
             if digits_dir.is_dir():
                 for ch in status.ip_address:
+                    if self._cancelled:
+                        return
                     clip = digits_dir / ("dot.wav" if ch == "." else f"{ch}.wav")
                     if clip.is_file():
                         await self._play_wav(clip)
@@ -140,8 +169,18 @@ class PipeWirePromptPlayer:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0:
+        self._active_proc = proc
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except TimeoutError:
+            proc.kill()
+            await proc.wait()
+            logger.warning("Audio playback timed out for %s", wav_path)
+            return
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+        if proc.returncode != 0 and not self._cancelled:
             logger.warning(
                 "Audio playback failed (%s): %s",
                 proc.returncode,
@@ -164,8 +203,13 @@ class PipeWirePromptPlayer:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        wav_bytes, _ = await espeak.communicate()
-        if not wav_bytes:
+        try:
+            wav_bytes, _ = await asyncio.wait_for(espeak.communicate(), timeout=15.0)
+        except TimeoutError:
+            espeak.kill()
+            await espeak.wait()
+            return
+        if not wav_bytes or self._cancelled:
             return
         player = await asyncio.create_subprocess_exec(
             "paplay",
@@ -175,7 +219,15 @@ class PipeWirePromptPlayer:
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.DEVNULL,
         )
-        await player.communicate(input=wav_bytes)
+        self._active_proc = player
+        try:
+            await asyncio.wait_for(player.communicate(input=wav_bytes), timeout=30.0)
+        except TimeoutError:
+            player.kill()
+            await player.wait()
+        finally:
+            if self._active_proc is player:
+                self._active_proc = None
 
     async def _run_pactl(self, *args: str) -> None:
         if not shutil.which("pactl"):
@@ -209,3 +261,6 @@ class MockPromptPlayer:
 
     async def set_mic_gain(self, level: float) -> None:
         self.mic_gain = max(0.0, min(1.5, level))
+
+    async def cancel_playback(self) -> None:
+        self.cancel_count = getattr(self, "cancel_count", 0) + 1

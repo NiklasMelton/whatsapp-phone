@@ -21,6 +21,7 @@ from typing import Any
 logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
+DEFAULT_CHROMIUM_POLICY_PATH = Path("/etc/chromium/policies/managed/whatsapp-phone.json")
 DEFAULT_AP_DHCP_CONF_PATH = Path("/etc/whatsapp-phone/dnsmasq-ap.conf")
 DEFAULT_ATA_DHCP_CONF_PATH = Path("/etc/whatsapp-phone/dnsmasq-ata.conf")
 DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path(
@@ -31,6 +32,19 @@ DEFAULT_PIPEWIRE_PULSE_CONF_PATH = Path(
 )
 DEFAULT_WIREPLUMBER_CONF_PATH = Path(
     "/etc/wireplumber/wireplumber.conf.d/51-whatsapp-phone-audio.conf"
+)
+DEFAULT_SYSTEMD_UNIT_DIR = Path("/etc/systemd/system")
+
+MANAGED_SYSTEMD_UNITS: tuple[str, ...] = (
+    "whatsapp-phone-ata-dhcp.service",
+    "whatsapp-phone-audio.service",
+    "whatsapp-phone-xvfb.service",
+    "whatsapp-phone-browser.service",
+    "whatsapp-phone.service",
+    "whatsapp-phone-wifi-watchdog.service",
+    "whatsapp-phone-updater.service",
+    "whatsapp-phone-updater.timer",
+    "whatsapp-phone-update-trigger.path",
 )
 
 
@@ -69,6 +83,8 @@ class InfraManifest:
 class InfraApplyResult:
     ok: bool
     browser_restart_needed: bool = False
+    audio_restart_needed: bool = False
+    systemd_reloaded: bool = False
     upgraded_packages: tuple[str, ...] = ()
     message: str = ""
 
@@ -134,17 +150,51 @@ def sync_pipewire_configs(
     return audio_changed or pulse_changed or wp_changed
 
 
+def sync_chromium_policy(
+    release_dir: Path, policy_dest: Path = DEFAULT_CHROMIUM_POLICY_PATH
+) -> bool:
+    """Sync Chromium managed policy (disables video capture, allows audio capture)."""
+    src = (
+        release_dir
+        / "install"
+        / "config"
+        / "chromium"
+        / "policies"
+        / "managed"
+        / "whatsapp-phone.json"
+    )
+    return _sync_file_if_changed(src, policy_dest)
+
+
+def sync_systemd_units(
+    release_dir: Path, unit_dir: Path = DEFAULT_SYSTEMD_UNIT_DIR
+) -> list[str]:
+    """Sync managed systemd unit files from a release; return names of changed units."""
+    src_dir = release_dir / "install" / "systemd"
+    if not src_dir.is_dir():
+        return []
+    changed: list[str] = []
+    for unit_name in MANAGED_SYSTEMD_UNITS:
+        src = src_dir / unit_name
+        dest = unit_dir / unit_name
+        if _sync_file_if_changed(src, dest):
+            changed.append(unit_name)
+    return changed
+
+
 async def apply_infra_manifest(
     release_dir: Path,
     *,
-    allow_apt_upgrades: bool = True,
+    allow_apt_upgrades: bool = False,
     chromium_env_path: Path = DEFAULT_CHROMIUM_ENV_PATH,
+    chromium_policy_path: Path = DEFAULT_CHROMIUM_POLICY_PATH,
     ap_dhcp_conf_path: Path = DEFAULT_AP_DHCP_CONF_PATH,
     ata_dhcp_conf_path: Path = DEFAULT_ATA_DHCP_CONF_PATH,
     pipewire_audio_conf_path: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
     pipewire_pulse_conf_path: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
+    systemd_unit_dir: Path = DEFAULT_SYSTEMD_UNIT_DIR,
 ) -> InfraApplyResult:
-    """Apply infra.json packages, pins, ATA DHCP config, PipeWire configs, and Chromium flags."""
+    """Apply infra.json configs, systemd units, Chromium policy/flags, and optional apt upgrades."""
     manifest_path = release_dir / "infra.json"
     if not manifest_path.is_file():
         return InfraApplyResult(ok=True, message="No infra.json in release.")
@@ -161,7 +211,32 @@ async def apply_infra_manifest(
         logger.warning("Could not write %s: %s", chromium_env_path, exc)
 
     audio_restart_needed = False
+    policy_changed = False
+    systemd_reloaded = False
     if os.geteuid() == 0:
+        try:
+            policy_changed = sync_chromium_policy(release_dir, chromium_policy_path)
+        except OSError as exc:
+            logger.warning("Could not sync Chromium policy %s: %s", chromium_policy_path, exc)
+
+        try:
+            changed_units = sync_systemd_units(release_dir, systemd_unit_dir)
+            if changed_units and shutil.which("systemctl"):
+                proc = await asyncio.create_subprocess_exec(
+                    "systemctl",
+                    "daemon-reload",
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await proc.wait()
+                systemd_reloaded = True
+                if "whatsapp-phone-audio.service" in changed_units:
+                    audio_restart_needed = True
+                if "whatsapp-phone-browser.service" in changed_units:
+                    flags_changed = True
+        except OSError as exc:
+            logger.warning("Could not sync systemd units: %s", exc)
+
         try:
             sync_ap_dhcp_config(release_dir, ap_dhcp_conf_path)
         except OSError as exc:
@@ -181,11 +256,12 @@ async def apply_infra_manifest(
             logger.warning("Could not sync ATA DHCP config %s: %s", ata_dhcp_conf_path, exc)
 
         try:
-            audio_restart_needed = sync_pipewire_configs(
+            if sync_pipewire_configs(
                 release_dir,
                 audio_dest=pipewire_audio_conf_path,
                 pulse_dest=pipewire_pulse_conf_path,
-            )
+            ):
+                audio_restart_needed = True
             if audio_restart_needed and shutil.which("systemctl"):
                 proc = await asyncio.create_subprocess_exec(
                     "systemctl",
@@ -198,12 +274,9 @@ async def apply_infra_manifest(
         except OSError as exc:
             logger.warning("Could not sync PipeWire configs: %s", exc)
 
+    browser_restart_needed = flags_changed or policy_changed or audio_restart_needed
     if not allow_apt_upgrades or not shutil.which("apt-get") or os.geteuid() != 0:
-        if (
-            (flags_changed or audio_restart_needed)
-            and os.geteuid() == 0
-            and shutil.which("systemctl")
-        ):
+        if browser_restart_needed and os.geteuid() == 0 and shutil.which("systemctl"):
             proc = await asyncio.create_subprocess_exec(
                 "systemctl",
                 "restart",
@@ -214,21 +287,32 @@ async def apply_infra_manifest(
             await proc.wait()
         return InfraApplyResult(
             ok=True,
-            browser_restart_needed=flags_changed or audio_restart_needed,
-            message="Applied Chromium flags (apt upgrades skipped on this host).",
+            browser_restart_needed=browser_restart_needed,
+            audio_restart_needed=audio_restart_needed,
+            systemd_reloaded=systemd_reloaded,
+            message="Applied configs and Chromium flags (apt upgrades skipped).",
         )
 
     def _run_apt() -> InfraApplyResult:
         env = {**os.environ, "DEBIAN_FRONTEND": "noninteractive"}
         before_chromium = _dpkg_version("chromium")
 
-        subprocess.run(["apt-get", "update", "-qq"], env=env, check=True)
-
-        # Ensure required packages & explicit release pins
+        # Only install MISSING packages from apt_ensure (plus explicitly pinned versions)
+        # so apt_ensure never silently upgrades already-installed Chromium/PipeWire.
         install_specs: list[str] = []
         for pkg in manifest.apt_ensure:
             pin = manifest.apt_pins.get(pkg)
-            install_specs.append(f"{pkg}={pin}" if pin else pkg)
+            if pin:
+                if _dpkg_version(pkg) != pin:
+                    install_specs.append(f"{pkg}={pin}")
+            elif not _is_pkg_installed(pkg):
+                install_specs.append(pkg)
+
+        upgrade_pkgs = [p for p in manifest.apt_upgrade if p not in manifest.apt_pins]
+
+        if install_specs or upgrade_pkgs:
+            subprocess.run(["apt-get", "update", "-qq"], env=env, check=True)
+
         if install_specs:
             subprocess.run(
                 [
@@ -243,8 +327,6 @@ async def apply_infra_manifest(
                 check=True,
             )
 
-        # Selectively upgrade unpinned rolling infra packages (e.g. chromium)
-        upgrade_pkgs = [p for p in manifest.apt_upgrade if p not in manifest.apt_pins]
         if upgrade_pkgs:
             subprocess.run(
                 [
@@ -264,7 +346,9 @@ async def apply_infra_manifest(
         upgraded = ("chromium",) if chromium_changed else ()
         return InfraApplyResult(
             ok=True,
-            browser_restart_needed=flags_changed or chromium_changed,
+            browser_restart_needed=browser_restart_needed or chromium_changed,
+            audio_restart_needed=audio_restart_needed,
+            systemd_reloaded=systemd_reloaded,
             upgraded_packages=upgraded,
             message=(
                 f"Chromium updated {before_chromium} -> {after_chromium}"
@@ -279,7 +363,7 @@ async def apply_infra_manifest(
         logger.exception("Failed applying infra.json via apt-get")
         return InfraApplyResult(ok=False, message=f"apt-get infra update failed: {exc}")
 
-    if (result.browser_restart_needed or audio_restart_needed) and shutil.which("systemctl"):
+    if result.browser_restart_needed and shutil.which("systemctl"):
         proc = await asyncio.create_subprocess_exec(
             "systemctl",
             "restart",
@@ -290,6 +374,18 @@ async def apply_infra_manifest(
         await proc.wait()
 
     return result
+
+
+def _is_pkg_installed(pkg: str) -> bool:
+    try:
+        out = subprocess.check_output(
+            ["dpkg-query", "-W", "-f=${Status}", pkg],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+        return out.strip() == "install ok installed"
+    except Exception:
+        return False
 
 
 def _dpkg_version(pkg: str) -> str:

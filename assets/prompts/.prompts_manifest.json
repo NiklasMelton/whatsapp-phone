@@ -11,6 +11,7 @@
   "digits/8.wav": "eight",
   "digits/9.wav": "nine",
   "digits/dot.wav": "dot",
+  "emergency_not_supported.wav": "Emergency numbers cannot be called on this WhatsApp phone. Please hang up and use a mobile phone or standard landline.",
   "invalid_number.wav": "That number could not be dialed. Please check the number and try again.",
   "no_internet.wav": "There is no internet connection. Please dial star star 9 9 9 hash to set up Wi-Fi.",
   "number_not_on_whatsapp.wav": "Sorry, that phone number is not on WhatsApp.",

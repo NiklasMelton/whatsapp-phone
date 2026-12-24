@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "notes": "Release-controlled system infrastructure manifest applied safely by the 04:00 AM root updater only when no call is active.",
+  "notes": "Release-controlled system infrastructure manifest. apt_ensure installs only missing packages; apt_upgrade runs only when auto_upgrade_chromium is explicitly enabled.",
   "apt_ensure": [
     "chromium",
     "pipewire",
@@ -11,10 +11,7 @@
     "uhubctl"
   ],
   "apt_upgrade": [
-    "chromium",
-    "pipewire",
-    "pipewire-pulse",
-    "wireplumber"
+    "chromium"
   ],
   "apt_pins": {},
   "chromium_extra_flags": []

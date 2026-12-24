@@ -149,7 +149,6 @@
       "[data-testid='voip-container-video-call']",
       "button[aria-label*='End call']",
       "button[aria-label*='Leave call']",
-      "div[aria-label*='Voice call']",
       "[data-testid='call-window']"
     ]
   }

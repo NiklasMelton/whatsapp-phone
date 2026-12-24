@@ -13,6 +13,7 @@
   </header>
 
   <main class="container{{ '' if status.wifi.connected else ' wifi-setup-only' }}" id="app-container">
+    <div id="connection-warn" class="warn-banner hidden">Lost connection to WhatsApp Phone — reconnecting...</div>
     <!-- Live Status Cards -->
     <section class="grid-status">
       <div class="stat-card" id="card-wifi">
@@ -69,7 +70,7 @@
           Link using the phone number on this very phone (easiest), or scan a live QR code from another device.
         </p>
         <div class="tabs">
-          <button class="tab active" data-tab="pair-code">8-Digit Phone Code (Recommended)</button>
+          <button class="tab active" data-tab="pair-code">8-Character Phone Code (Recommended)</button>
           <button class="tab" data-tab="qr-code">Live QR Code</button>
         </div>
 
@@ -99,7 +100,7 @@
     <!-- Speed Dial -->
     <section class="card">
       <h2>Speed Dial</h2>
-      <p class="hint">Pick up the landline handset and dial the shortcut key (e.g. <strong>1</strong> or <strong>1#</strong>) to call immediately.</p>
+      <p class="hint">Pick up the landline handset and dial the shortcut key followed by <strong>#</strong> (e.g. <strong>1#</strong>) to call immediately, or wait {{ status.settings.no_key_timeout_sec }}s after dialing <strong>1</strong>.</p>
       <div id="speed-dial-list" class="list"></div>
       <form id="speed-dial-form" class="grid-form">
         <input type="text" id="sd-key" placeholder="Key (e.g. 1)" maxlength="4" required>
@@ -173,7 +174,9 @@
         <a href="/api/diagnostics.zip" class="btn">Download Diagnostics</a>
       </div>
       <div id="update-msg" class="feedback"></div>
-      <p class="hint small">Handset codes: dial <strong>*0#</strong> to hear IP address, dial <strong>**999#</strong> to restart Wi-Fi setup hotspot.</p>
+      <div id="updater-last-status" class="hint small"></div>
+      <p class="hint small">Handset codes: dial <strong>*0#</strong> to hear status &amp; IP address, dial <strong>**999#</strong> to restart Wi-Fi setup hotspot.</p>
+      <p class="hint small"><strong>Emergency Calling Notice:</strong> This WhatsApp landline phone cannot call emergency services (<strong>911 / 112 / 999</strong>). Use a mobile phone or standard telephone line for emergencies.</p>
     </section>
 
     <!-- Collapsed Advanced Configuration (hidden by default for non-tech users) -->
@@ -204,7 +207,7 @@
               <input type="text" id="adv-sip-user" value="{{ status.settings.sip_user }}">
             </label>
             <label>SIP Auth Password (optional)
-              <input type="text" id="adv-sip-pass" placeholder="Leave blank for open local link" value="{{ status.settings.sip_password }}">
+              <input type="password" id="adv-sip-pass" autocomplete="new-password" placeholder="{{ 'Configured (leave blank to keep)' if status.settings.sip_password_set else 'Leave blank for open local link' }}" value="">
             </label>
             <label>HT801 v2 Dial Plan (<code>auto</code> for instant local dialing)
               <input type="text" id="adv-dial-plan" value="{{ status.settings.dial_plan }}">
@@ -215,8 +218,8 @@
             <label>SIP Keepalive Interval (sec)
               <input type="number" step="1" min="5" max="120" id="adv-options-interval" value="{{ status.settings.options_interval_sec }}">
             </label>
-            <label>GitHub Releases Repo
-              <input type="text" id="adv-github-repo" value="{{ status.settings.github_repo }}">
+            <label>GitHub Releases Repo (pinned)
+              <input type="text" id="adv-github-repo" value="{{ status.settings.github_repo }}" readonly>
             </label>
             <label>Auto-Update Hour (0-23)
               <input type="number" min="0" max="23" id="adv-check-hour" value="{{ status.settings.check_hour_local }}">
@@ -254,7 +257,7 @@
         <div class="btn-row" style="margin-top: 10px;">
           <button type="button" id="btn-ata-resync" class="btn">Sync HT801 Config Now</button>
           <button type="button" id="btn-ata-usb-cycle" class="btn">Power-Cycle HT801 (USB)</button>
-          <button type="button" id="btn-forget-wifi" class="btn danger">Forget Wi-Fi &amp; Start Setup Hotspot</button>
+          <button type="button" id="btn-forget-wifi" class="btn danger">Reset All Saved Wi-Fi &amp; Start Hotspot</button>
         </div>
         <div id="adv-conn-msg" class="feedback"></div>
 

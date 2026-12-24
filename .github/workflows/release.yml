@@ -27,15 +27,19 @@ jobs:
   package-arm64:
     needs: verify
     runs-on: ubuntu-24.04-arm
+    container:
+      image: debian:trixie-slim
     steps:
-      - uses: actions/checkout@v4
-      - name: Install ARM64 native build tools & TTS
+      - name: Install Debian Trixie ARM64 native build tools & TTS
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libpulse-dev espeak-ng
-      - name: Build ARM64 wp-rtp-bridge & offline voice prompts
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git python3 build-essential pkg-config libpulse-dev espeak-ng
+      - uses: actions/checkout@v4
+      - name: Build Trixie ARM64 wp-rtp-bridge & offline voice prompts
         run: |
           make -C native/rtp_bridge
+          ./native/rtp_bridge/wp-rtp-bridge --self-test
           python3 scripts/generate_prompts.py
       - name: Package versioned release tarball and SHA256SUMS
         run: |

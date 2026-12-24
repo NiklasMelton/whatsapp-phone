@@ -39,6 +39,7 @@ from whatsapp_phone.whatsapp.interface import (
     WhatsAppEvent,
     WhatsAppIncomingCallEvent,
     WhatsAppLinkState,
+    WhatsAppLinkStateChangedEvent,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,7 +78,8 @@ class CallSnapshot:
 
 
 NetworkProvider = Callable[[], NetworkSnapshot]
-WiFiSetupTrigger = Callable[[], Awaitable[None]]
+NetworkRefreshProvider = Callable[[], Awaitable[NetworkSnapshot]]
+WiFiSetupTrigger = Callable[[], Awaitable[bool | None]]
 
 
 class CallOrchestrator:
@@ -92,6 +94,7 @@ class CallOrchestrator:
         whatsapp: WhatsAppController,
         prompts: PromptPlayer,
         network_provider: NetworkProvider | None = None,
+        network_refresh_provider: NetworkRefreshProvider | None = None,
         on_wifi_setup_requested: WiFiSetupTrigger | None = None,
     ) -> None:
         self.config = config
@@ -102,6 +105,7 @@ class CallOrchestrator:
         self._network_provider = network_provider or (
             lambda: NetworkSnapshot(wifi_connected=True, ip_address="127.0.0.1")
         )
+        self._network_refresh_provider = network_refresh_provider
         self._on_wifi_setup_requested = on_wifi_setup_requested
 
         self._state = CallState.IDLE
@@ -152,6 +156,11 @@ class CallOrchestrator:
             await self._on_whatsapp_connected()
         elif isinstance(event, WhatsAppCallEndedEvent):
             await self._on_whatsapp_ended(event.reason)
+        elif (
+            isinstance(event, WhatsAppLinkStateChangedEvent)
+            and event.state == WhatsAppLinkState.DISCONNECTED
+        ):
+            await self._on_whatsapp_ended("browser_disconnected")
 
     async def _on_handset_dial(self, raw_digits: str) -> None:
         resolution = resolve_dial_input(
@@ -161,6 +170,11 @@ class CallOrchestrator:
             smart_us_uk_ie=self.config.ata.smart_us_uk_ie_dialing,
         )
         logger.info("Handset dial %r -> %s (%s)", raw_digits, resolution.kind, resolution.e164)
+
+        if resolution.kind == DialKind.EMERGENCY:
+            logger.warning("Emergency number %r dialed; playing unsupported warning", raw_digits)
+            await self._play_offline_prompt(VoicePrompt.EMERGENCY_NOT_SUPPORTED)
+            return
 
         if resolution.kind == DialKind.SERVICE_STATUS:
             await self._run_status_announcement()
@@ -187,6 +201,10 @@ class CallOrchestrator:
     async def _initiate_outgoing_call(self, resolution: DialResolution) -> None:
         assert resolution.e164 is not None
         net = self._network_provider()
+        if not net.wifi_connected and self._network_refresh_provider is not None:
+            # Re-check live Wi-Fi status before refusing a call due to a stale boot cache
+            with contextlib.suppress(Exception):
+                net = await self._network_refresh_provider()
         if not net.wifi_connected:
             await self._play_offline_prompt(VoicePrompt.NO_INTERNET)
             return
@@ -310,8 +328,11 @@ class CallOrchestrator:
         async with self._lock:
             prev_state = self._state
             self._generation += 1
+            my_gen = self._generation
             self._reset_to_idle_locked()
 
+        if prev_state == CallState.PLAYING_PROMPT:
+            await self.prompts.cancel_playback()
         if prev_state != CallState.IDLE:
             logger.info("Handset hangup from state %s", prev_state)
         if prev_state == CallState.INCOMING_RINGING:
@@ -323,9 +344,20 @@ class CallOrchestrator:
         }:
             await self.whatsapp.end_call()
 
-        await self.ata.notify_call_ended()
+        # Only tear down ATA if a new call hasn't started while WhatsApp was hanging up
+        should_end_ata = False
+        async with self._lock:
+            should_end_ata = my_gen == self._generation
+        if should_end_ata:
+            await self.ata.notify_call_ended()
 
     async def _on_whatsapp_incoming(self, event: WhatsAppIncomingCallEvent) -> None:
+        if not self.ata.status().registered:
+            logger.warning(
+                "Ignoring incoming WhatsApp call from %s: HT801 v2 is not registered",
+                event.caller_name,
+            )
+            return
         async with self._lock:
             if self._state != CallState.IDLE:
                 logger.info(
@@ -396,10 +428,13 @@ class CallOrchestrator:
         try:
             await self.prompts.play_prompt(prompt)
         finally:
+            still_current = False
             async with self._lock:
                 if expected_gen == self._generation:
                     self._reset_to_idle_locked()
-            await self.ata.notify_call_ended()
+                    still_current = True
+            if still_current:
+                await self.ata.notify_call_ended()
 
     async def _run_status_announcement(self) -> None:
         async with self._lock:
@@ -410,6 +445,9 @@ class CallOrchestrator:
             self._state = CallState.PLAYING_PROMPT
 
         net = self._network_provider()
+        if self._network_refresh_provider is not None:
+            with contextlib.suppress(Exception):
+                net = await self._network_refresh_provider()
         wa_status = self.whatsapp.status()
         handset_status = self.ata.status()
         announcement = StatusAnnouncement(
@@ -422,10 +460,13 @@ class CallOrchestrator:
         try:
             await self.prompts.speak_status(announcement)
         finally:
+            still_current = False
             async with self._lock:
                 if my_gen == self._generation:
                     self._reset_to_idle_locked()
-            await self.ata.notify_call_ended()
+                    still_current = True
+            if still_current:
+                await self.ata.notify_call_ended()
 
     async def _run_wifi_setup_service_code(self) -> None:
         async with self._lock:
@@ -435,10 +476,19 @@ class CallOrchestrator:
             my_gen = self._generation
             self._state = CallState.PLAYING_PROMPT
 
-        if self._on_wifi_setup_requested is not None:
-            await self._on_wifi_setup_requested()
+        # Answer SIP INVITE immediately so HT801 v2 does not time out while AP starts
         await self.ata.open_audio_for_prompt()
-        await self._finish_prompt_and_end(my_gen, VoicePrompt.WIFI_SETUP_STARTED)
+        ap_ok = True
+        if self._on_wifi_setup_requested is not None:
+            try:
+                res = await self._on_wifi_setup_requested()
+                if res is False:
+                    ap_ok = False
+            except Exception:
+                logger.exception("Wi-Fi setup service code failed")
+                ap_ok = False
+        prompt = VoicePrompt.WIFI_SETUP_STARTED if ap_ok else VoicePrompt.CALL_FAILED
+        await self._finish_prompt_and_end(my_gen, prompt)
 
     def _reset_to_idle_locked(self) -> None:
         self._state = CallState.IDLE

@@ -73,9 +73,19 @@ async def run_daemon(
             ap_mode=st.ap_mode,
         )
 
-    async def _request_wifi_setup() -> None:
+    async def _refresh_network_snapshot() -> NetworkSnapshot:
+        st = await wifi.refresh_status()
+        return NetworkSnapshot(
+            wifi_connected=st.connected,
+            ip_address=st.ip_address,
+            ssid=st.ssid,
+            ap_mode=st.ap_mode,
+        )
+
+    async def _request_wifi_setup() -> bool:
         logger.warning("Service code **999# triggered Wi-Fi setup hotspot")
-        await wifi.start_ap_mode()
+        st = await wifi.start_ap_mode()
+        return st.ap_mode
 
     orchestrator = CallOrchestrator(
         config=config,
@@ -84,6 +94,7 @@ async def run_daemon(
         whatsapp=whatsapp,
         prompts=prompts,
         network_provider=_network_snapshot,
+        network_refresh_provider=_refresh_network_snapshot,
         on_wifi_setup_requested=_request_wifi_setup,
     )
 
@@ -104,10 +115,19 @@ async def run_daemon(
     except Exception:
         logger.exception("Initial Wi-Fi status refresh failed; continuing to start Web UI")
 
+    # Reapply persisted audio speaker volume & microphone gain on every boot
+    try:
+        await prompts.set_speaker_volume(config.audio.speaker_volume)
+        await prompts.set_mic_gain(config.audio.mic_gain)
+    except Exception:
+        logger.exception("Initial PipeWire volume/gain restore failed; continuing")
+
+    ata_started = False
     try:
         await ata.start()
+        ata_started = True
     except Exception:
-        logger.exception("HT801 v2 SIP gateway startup failed; Web UI will still start")
+        logger.exception("HT801 v2 SIP gateway startup failed; will retry in background")
 
     try:
         await whatsapp.start()
@@ -132,6 +152,10 @@ async def run_daemon(
     server_task = asyncio.create_task(server.serve())
     stop_task = asyncio.create_task(stop_event.wait())
     ata_sync_task = asyncio.create_task(_ata_provision_sync_loop(services, stop_event))
+    wifi_refresh_task = asyncio.create_task(_wifi_status_refresh_loop(wifi, stop_event))
+    ata_retry_task: asyncio.Task[None] | None = (
+        None if ata_started else asyncio.create_task(_ata_start_retry_loop(ata, stop_event))
+    )
     try:
         done, pending = await asyncio.wait(
             {server_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
@@ -142,12 +166,48 @@ async def run_daemon(
         for task in pending:
             task.cancel()
     finally:
-        ata_sync_task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await ata_sync_task
+        for bg_task in (ata_sync_task, wifi_refresh_task, ata_retry_task):
+            if bg_task is not None:
+                bg_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await bg_task
         await whatsapp.stop()
         await ata.stop()
         logger.info("whatsapp-phone daemon stopped cleanly")
+
+
+async def _wifi_status_refresh_loop(wifi: WiFiManager, stop_event: asyncio.Event) -> None:
+    """Keep cached Wi-Fi status fresh independently of Web UI polling."""
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=10.0)
+            return
+        except TimeoutError:
+            pass
+        try:
+            await wifi.refresh_status()
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error refreshing Wi-Fi status in background")
+
+
+async def _ata_start_retry_loop(ata: ATABackend, stop_event: asyncio.Event) -> None:
+    """Retry starting the SIP gateway if initial socket bind failed at boot."""
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=5.0)
+            return
+        except TimeoutError:
+            pass
+        try:
+            await ata.start()
+            logger.info("HT801 v2 SIP gateway started after retry")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning("Retrying HT801 v2 SIP gateway startup in 5s...")
 
 
 async def _ata_provision_sync_loop(services: AppServices, stop_event: asyncio.Event) -> None:

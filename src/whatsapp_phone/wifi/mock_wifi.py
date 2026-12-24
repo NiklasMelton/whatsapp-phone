@@ -88,3 +88,7 @@ class MockWiFiManager:
     async def forget_wifi_and_start_ap(self) -> WiFiStatus:
         self.forgotten_count = getattr(self, "forgotten_count", 0) + 1
         return await self.start_ap_mode()
+
+    async def forget_current_wifi_and_start_ap(self) -> WiFiStatus:
+        self.forgotten_current_count = getattr(self, "forgotten_current_count", 0) + 1
+        return await self.start_ap_mode()

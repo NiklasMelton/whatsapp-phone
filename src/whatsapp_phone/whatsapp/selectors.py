@@ -85,27 +85,41 @@ def load_selectors(
     *,
     state_dir: Path | str | None = None,
 ) -> SelectorBundle:
-    """Load selectors, preferring a valid `<state_dir>/selectors_override.json` if present."""
+    """Load selectors, preferring `<state_dir>/selectors_override.json` unless bundled is newer."""
+    target = Path(path) if path is not None else default_selectors_path()
+    bundled_raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
+    bundled = parse_selectors_dict(bundled_raw, source="bundled")
+
     if state_dir is not None:
         override_path = Path(state_dir) / OVERRIDE_FILENAME
         if override_path.is_file():
             try:
                 raw_override: dict[str, Any] = json.loads(override_path.read_text(encoding="utf-8"))
+                base_at = str(raw_override.get("base_bundled_updated_at", ""))
+                # If a newer official release updated selectors.json after this local hot-patch,
+                # prefer the newer bundled selectors so stale overrides never shadow official fixes.
+                if base_at and bundled.updated_at and bundled.updated_at > base_at:
+                    return bundled
                 return parse_selectors_dict(raw_override, source="override")
             except (OSError, json.JSONDecodeError, ValueError):
                 # Never break calling due to a corrupted override; fall back to bundled
                 pass
 
-    target = Path(path) if path is not None else default_selectors_path()
-    raw: dict[str, Any] = json.loads(target.read_text(encoding="utf-8"))
-    return parse_selectors_dict(raw, source="bundled")
+    return bundled
 
 
 def save_selectors_override(state_dir: Path | str, raw: dict[str, Any]) -> SelectorBundle:
     """Validate and atomically save `<state_dir>/selectors_override.json`."""
     bundle = parse_selectors_dict(raw, source="override")
     override_path = Path(state_dir) / OVERRIDE_FILENAME
-    atomic_write_json(override_path, bundle.to_dict())
+    payload = bundle.to_dict()
+    try:
+        bundled = load_selectors()
+        if bundled.updated_at:
+            payload["base_bundled_updated_at"] = bundled.updated_at
+    except Exception:
+        pass
+    atomic_write_json(override_path, payload, mode=0o644)
     return bundle
 
 
