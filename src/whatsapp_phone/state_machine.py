@@ -8,6 +8,7 @@ call-idle gating.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -206,11 +207,17 @@ class CallOrchestrator:
             self._last_dialed = resolution
             self._muted = False
 
-        await self.ata.notify_outgoing_dialing(resolution.e164)
-
+        t0 = asyncio.get_running_loop().time()
+        # Start WhatsApp dialing immediately in parallel with ATA early-media / RTP setup
+        dial_task = asyncio.create_task(self.whatsapp.place_voice_call(resolution.e164))
         try:
-            result = await self.whatsapp.place_voice_call(resolution.e164)
+            await self.ata.notify_outgoing_dialing(resolution.e164)
+            result = await dial_task
         except Exception:
+            if not dial_task.done():
+                dial_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await dial_task
             logger.exception("Unexpected error placing WhatsApp call to %s", resolution.e164)
             result = CallAttemptResult.FAILED
 
@@ -230,13 +237,20 @@ class CallOrchestrator:
             if self._state != CallState.OUTGOING_DIALING:
                 return
 
+            elapsed = asyncio.get_running_loop().time() - t0
             if result == CallAttemptResult.RINGING:
                 self._state = CallState.OUTGOING_RINGING
+                logger.info(
+                    "Outgoing call to %s reached alerting in %.2fs", resolution.e164, elapsed
+                )
                 await self.ata.notify_outgoing_alerting(resolution.e164)
                 return
 
             if result == CallAttemptResult.CONNECTED:
                 self._state = CallState.IN_CALL
+                logger.info(
+                    "Outgoing call to %s connected in %.2fs", resolution.e164, elapsed
+                )
                 await self.ata.notify_call_active(resolution.e164, incoming=False)
                 return
 

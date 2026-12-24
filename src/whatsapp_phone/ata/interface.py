@@ -110,3 +110,7 @@ class ATABackend(Protocol):
     async def test_ring(self, duration_sec: float = 4.0) -> None:
         """Briefly ring the physical landline phone from the Web UI 'Test Ring' button."""
         ...
+
+    async def request_reprovision(self, *, reboot: bool = False) -> bool:
+        """Send SIP NOTIFY (Event: check-sync) so the HT801 v2 re-fetches cfg.xml."""
+        ...

@@ -551,7 +551,7 @@ class PlaywrightWhatsAppController:
         current_title = await self._current_chat_header_title()
         if not current_title or current_title != self._active_chat_title:
             return False
-        call_btn = await self._first_visible(
+        call_btn = await self._wait_any_visible_selector(
             self.selectors.chat_and_dial.get("voice_call_button", ()),
             timeout_ms=250,
         )
@@ -566,7 +566,7 @@ class PlaywrightWhatsAppController:
             return
         with contextlib.suppress(Exception):
             await self._page.keyboard.press("Escape")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
             await self._page.keyboard.press("Escape")
 
     async def _try_fast_new_chat_dial(self, e164_phone: str) -> bool:
@@ -584,80 +584,165 @@ class PlaywrightWhatsAppController:
         prev_title = await self._current_chat_header_title()
 
         # Instant DOM check whether New chat search box is already open
-        search_sel_open: str | None = await self._page.evaluate(
-            """(selectors) => {
-                for (const sel of selectors) {
-                    const el = document.querySelector(sel);
-                    if (!el) continue;
-                    const r = el.getBoundingClientRect();
-                    if (r.width > 0 && r.height > 0) return sel;
-                }
-                return null;
-            }""",
-            search_sels,
-        )
-        if search_sel_open is not None:
-            search_input = self._page.locator(search_sel_open).first
-        else:
-            new_chat_btn = await self._first_visible(tuple(new_chat_sels), timeout_ms=600)
+        search_input = await self._wait_any_visible_selector(tuple(search_sels), timeout_ms=0)
+        if search_input is None:
+            new_chat_btn = await self._wait_any_visible_selector(
+                tuple(new_chat_sels), timeout_ms=600
+            )
             if new_chat_btn is None:
                 return False
             await new_chat_btn.click(timeout=2000)
-            search_input = await self._first_visible(tuple(search_sels), timeout_ms=1500)
+            search_input = await self._wait_any_visible_selector(
+                tuple(search_sels), timeout_ms=1500
+            )
             if search_input is None:
                 await self._close_new_chat_drawer()
                 return False
 
         await search_input.fill(e164_phone)
-        # Allow React search filter to flush before inspecting results
-        await asyncio.sleep(0.15)
 
-        static_actions = {"new group", "new contact", "new community", "new call", "new broadcast"}
         selected_title = ""
-        matched_row = None
+        found_target = False
+        no_results_since: float | None = None
+        target_digits = _digits_only(e164_phone)
         deadline = asyncio.get_running_loop().time() + 2.0
 
         while asyncio.get_running_loop().time() < deadline:
             try:
                 probe: dict[str, Any] = await self._page.evaluate(
-                    """() => {
+                    """({targetDigits}) => {
+                        for (const prev of document.querySelectorAll('[data-wp-dial-target]')) {
+                            prev.removeAttribute('data-wp-dial-target');
+                        }
+                        const isVis = (el) => {
+                            if (!el) return false;
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0;
+                        };
+                        const inDrawer = (el) => {
+                            const r = el.getBoundingClientRect();
+                            return r.width > 0 && r.height > 0 && r.left < 460 && r.top > 100;
+                        };
                         const items = [...document.querySelectorAll("div[role=listitem]")]
-                            .filter(el => {
-                                const r = el.getBoundingClientRect();
-                                return r.width > 0 && r.height > 0 && r.left < 460 && r.top > 100;
-                            });
+                            .filter(inDrawer);
+                        const staticRe =
+                            /^(new group|new contact|new community|new call|new broadcast)$/i;
+                        const headerRe = new RegExp(
+                            "^(contacts on whatsapp|not in your contacts|frequently contacted|" +
+                            "search results|chats|messages|other contacts|contacts|#|#?[a-z])$",
+                            "i",
+                        );
                         const texts = items.map(el => (el.innerText || "").trim());
                         const hasStatic = texts.some(t =>
                             /^(new group|new contact|new community)/i.test(t)
                         );
-                        return {count: items.length, hasStatic, first: texts[0] || ""};
-                    }"""
+                        if (hasStatic) {
+                            return {status: "waiting"};
+                        }
+
+                        // Wait if WhatsApp is still searching outside local contacts
+                        const progressNodes = document.querySelectorAll(
+                            "div, span, [role='progressbar']"
+                        );
+                        const searching = [...progressNodes]
+                            .some(el => {
+                                if (!inDrawer(el)) return false;
+                                if (el.getAttribute("role") === "progressbar") return true;
+                                const txt = (el.textContent || "").trim();
+                                return /^looking (outside|for)/i.test(txt) && txt.length < 80;
+                            });
+                        if (searching) {
+                            return {status: "waiting"};
+                        }
+
+                        // Detect explicit "No results found" state to bail out early
+                        const noRes = [...document.querySelectorAll("div, span")]
+                            .some(el => {
+                                if (!inDrawer(el)) return false;
+                                const txt = (el.textContent || "").trim();
+                                return /^no (results|contacts|chats)/i.test(txt) && txt.length < 80;
+                            });
+                        if (noRes && items.length === 0) {
+                            return {status: "no_results"};
+                        }
+
+                        const candidates = [];
+                        for (const el of items) {
+                            const txt = (el.innerText || "").trim();
+                            if (!txt) continue;
+                            const firstLine = txt.split(/\\r?\\n/)[0].trim();
+                            if (
+                                !firstLine ||
+                                staticRe.test(firstLine) ||
+                                headerRe.test(firstLine)
+                            ) {
+                                continue;
+                            }
+                            const r = el.getBoundingClientRect();
+                            const chatBtn = [...el.querySelectorAll("button, div[role='button']")]
+                                .find(b => isVis(b) && /^chat$/i.test((b.innerText || "").trim()));
+                            const hasContactUi = Boolean(
+                                chatBtn ||
+                                el.querySelector("img, [role='button'], span[title]")
+                            );
+                            if (!hasContactUi && r.height < 50) {
+                                continue;
+                            }
+                            const digits = txt.replace(/\\D+/g, "");
+                            const tail7 = targetDigits.length >= 7 ? targetDigits.slice(-7) : "";
+                            const digitMatch = Boolean(
+                                targetDigits && digits && (
+                                    digits.includes(targetDigits) ||
+                                    (tail7 && digits.includes(tail7))
+                                )
+                            );
+                            candidates.push({
+                                el: chatBtn || el,
+                                title: firstLine,
+                                digitMatch,
+                            });
+                        }
+
+                        if (candidates.length === 0) {
+                            return {status: noRes ? "no_results" : "waiting"};
+                        }
+                        if (candidates.length > 3) {
+                            const exact = candidates.find(c => c.digitMatch);
+                            if (!exact) return {status: "waiting"};
+                            exact.el.setAttribute("data-wp-dial-target", "1");
+                            return {status: "found", title: exact.title};
+                        }
+                        const chosen = candidates.find(c => c.digitMatch) || candidates[0];
+                        chosen.el.setAttribute("data-wp-dial-target", "1");
+                        return {status: "found", title: chosen.title};
+                    }""",
+                    {"targetDigits": target_digits},
                 )
             except Exception:
                 break
 
-            count = int(probe.get("count", 0))
-            has_static = bool(probe.get("hasStatic", True))
-            first_text = str(probe.get("first", "")).strip()
-            first_line = first_text.splitlines()[0].strip() if first_text else ""
-
-            if (
-                not has_static
-                and 1 <= count <= 3
-                and first_line
-                and first_line.lower() not in static_actions
-            ):
-                first_sels = self.selectors.chat_and_dial.get(
-                    "new_chat_first_result",
-                    ("div[role='listitem'][data-testid='list-item-0']",),
-                )
-                matched_row = self._page.locator(first_sels[0]).first
-                selected_title = first_line
+            status = str(probe.get("status", "waiting"))
+            if status == "found":
+                found_target = True
+                selected_title = str(probe.get("title", "")).strip()
                 break
+            if status == "no_results":
+                now_ts = asyncio.get_running_loop().time()
+                if no_results_since is None:
+                    no_results_since = now_ts
+                elif now_ts - no_results_since >= 0.35:
+                    logger.info(
+                        "Fast New chat search returned no results for %s; falling back to URL dial",
+                        e164_phone,
+                    )
+                    await self._close_new_chat_drawer()
+                    return False
+            else:
+                no_results_since = None
 
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.04)
 
-        if matched_row is None:
+        if not found_target:
             logger.info(
                 "Fast New chat search found no direct match for %s; falling back to URL dial",
                 e164_phone,
@@ -665,10 +750,9 @@ class PlaywrightWhatsAppController:
             await self._close_new_chat_drawer()
             return False
 
-        await matched_row.click(timeout=2000)
+        await self._page.locator("[data-wp-dial-target='1']").first.click(timeout=2000)
 
         # Single fast JS poll waiting for drawer close + header swap + Voice call button
-        target_digits = _digits_only(e164_phone)
         swap_deadline = asyncio.get_running_loop().time() + 2.5
         while asyncio.get_running_loop().time() < swap_deadline:
             state: dict[str, Any] = await self._page.evaluate(
@@ -678,18 +762,24 @@ class PlaywrightWhatsAppController:
                         const r = el.getBoundingClientRect();
                         return r.width > 0 && r.height > 0;
                     };
-                    const drawerOpen = searchSels.some(s => isVis(document.querySelector(s)));
+                    const drawerOpen = searchSels.some(s => {
+                        try { return isVis(document.querySelector(s)); } catch (_) { return false; }
+                    });
                     let title = "";
                     for (const s of headerSels) {
-                        const el = document.querySelector(s);
-                        if (isVis(el)) {
-                            const t = (el.getAttribute("title") || el.innerText || "").trim();
-                            if (t) { title = t; break; }
-                        }
+                        try {
+                            const el = document.querySelector(s);
+                            if (isVis(el)) {
+                                const t = (el.getAttribute("title") || el.innerText || "").trim();
+                                if (t) { title = t; break; }
+                            }
+                        } catch (_) {}
                     }
                     let callSel = null;
                     for (const s of callSels) {
-                        if (isVis(document.querySelector(s))) { callSel = s; break; }
+                        try {
+                            if (isVis(document.querySelector(s))) { callSel = s; break; }
+                        } catch (_) {}
                     }
                     return {drawerOpen, title, callSel};
                 }""",
@@ -708,7 +798,7 @@ class PlaywrightWhatsAppController:
                 self._active_chat_phone = e164_phone
                 self._active_chat_title = cur_title
                 return True
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.04)
 
         await self._close_new_chat_drawer()
         return False
@@ -719,30 +809,93 @@ class PlaywrightWhatsAppController:
         await self._page.goto(url, wait_until="domcontentloaded", timeout=35_000)
         await self._install_observer(self._page)
 
+        call_sels = list(self.selectors.chat_and_dial.get("voice_call_button", ()))
+        nux_sels = list(self.selectors.app_state.get("nux_close_button", ()))
+        call_guard_sels = list(
+            self.selectors.call_controls.get("accept_call_button", ())
+        ) + list(self.selectors.call_controls.get("active_call_markers", ()))
+
         deadline = asyncio.get_running_loop().time() + 30.0
         while asyncio.get_running_loop().time() < deadline:
-            await self._dismiss_blocking_overlays()
-
-            invalid = await self._first_visible(
-                self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
-                timeout_ms=250,
+            probe: dict[str, Any] = await self._page.evaluate(
+                """({callSels, nuxSels, callGuardSels}) => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    for (const sel of nuxSels) {
+                        try {
+                            const el = document.querySelector(sel);
+                            if (isVis(el)) { el.click(); return {status: "dismissed"}; }
+                        } catch (_) {}
+                    }
+                    const dlgNodes = document.querySelectorAll(
+                        "div[role='dialog'], div[data-animate-modal-popup='true']"
+                    );
+                    const dialogs = [...dlgNodes].filter(isVis);
+                    for (const dlg of dialogs) {
+                        const txt = (dlg.innerText || "").toLowerCase();
+                        if (txt.includes("invalid")) {
+                            const okBtn = [...dlg.querySelectorAll("button")].find(
+                                b => isVis(b) && /^ok$/i.test((b.innerText || "").trim())
+                            );
+                            if (okBtn) okBtn.click();
+                            return {status: "invalid"};
+                        }
+                    }
+                    const overlay = document.querySelector("[data-wds-dialog-overlay='true']");
+                    if (isVis(overlay)) {
+                        const callActive = callGuardSels.some(s => {
+                            try {
+                                return isVis(document.querySelector(s));
+                            } catch (_) {
+                                return false;
+                            }
+                        });
+                        if (!callActive) {
+                            const btns = [...overlay.querySelectorAll("button")];
+                            const match = btns.find(b =>
+                                isVis(b) && /^(close|continue|ok|not now|cancel)$/i.test(
+                                    (b.getAttribute("aria-label") || b.innerText || "").trim()
+                                )
+                            ) || btns.find(b =>
+                                b.getAttribute("tabindex") === "-1" &&
+                                b.getAttribute("aria-hidden") === "true"
+                            );
+                            if (match) { match.click(); return {status: "dismissed"}; }
+                            return {status: "overlay_escape"};
+                        }
+                    }
+                    let unsupportedCallSel = false;
+                    for (const sel of callSels) {
+                        try {
+                            if (isVis(document.querySelector(sel))) {
+                                return {status: "call_ready", callSel: sel};
+                            }
+                        } catch (_) {
+                            unsupportedCallSel = true;
+                        }
+                    }
+                    return {status: "waiting", hasDialog: dialogs.length > 0, unsupportedCallSel};
+                }""",
+                {"callSels": call_sels, "nuxSels": nux_sels, "callGuardSels": call_guard_sels},
             )
-            if invalid is not None:
-                ok_btn = await self._first_visible(
-                    self.selectors.chat_and_dial.get("dialog_ok_button", ()),
-                    timeout_ms=500,
-                )
-                if ok_btn is not None:
-                    await ok_btn.click()
+
+            status = str(probe.get("status", "waiting"))
+            if status == "invalid":
                 return CallAttemptResult.NOT_ON_WHATSAPP
-
-            call_btn = await self._first_visible(
-                self.selectors.chat_and_dial.get("voice_call_button", ()),
-                timeout_ms=400,
-            )
-            if call_btn is not None:
+            if status == "overlay_escape":
+                with contextlib.suppress(Exception):
+                    await self._page.keyboard.press("Escape")
+                await asyncio.sleep(0.05)
+                continue
+            if status == "dismissed":
+                await asyncio.sleep(0.05)
+                continue
+            if status == "call_ready" and probe.get("callSel"):
                 self._clear_selector_warning("voice_call_button")
-                await call_btn.click(timeout=3000)
+                await self._page.locator(str(probe["callSel"])).first.click(timeout=3000)
                 self._active_chat_phone = e164_phone
                 self._active_chat_title = await self._current_chat_header_title()
                 dt = asyncio.get_running_loop().time() - t0
@@ -753,7 +906,39 @@ class PlaywrightWhatsAppController:
                 )
                 return CallAttemptResult.RINGING
 
-            await asyncio.sleep(0.3)
+            if probe.get("unsupportedCallSel"):
+                call_btn = await self._first_visible(
+                    self.selectors.chat_and_dial.get("voice_call_button", ()),
+                    timeout_ms=200,
+                )
+                if call_btn is not None:
+                    self._clear_selector_warning("voice_call_button")
+                    await call_btn.click(timeout=3000)
+                    self._active_chat_phone = e164_phone
+                    self._active_chat_title = await self._current_chat_header_title()
+                    dt = asyncio.get_running_loop().time() - t0
+                    logger.info(
+                        "Placed WhatsApp voice call to %s in %.2fs (url_fallback)",
+                        e164_phone,
+                        dt,
+                    )
+                    return CallAttemptResult.RINGING
+
+            if probe.get("hasDialog"):
+                invalid = await self._first_visible(
+                    self.selectors.chat_and_dial.get("invalid_number_dialog", ()),
+                    timeout_ms=150,
+                )
+                if invalid is not None:
+                    ok_btn = await self._first_visible(
+                        self.selectors.chat_and_dial.get("dialog_ok_button", ()),
+                        timeout_ms=300,
+                    )
+                    if ok_btn is not None:
+                        await ok_btn.click()
+                    return CallAttemptResult.NOT_ON_WHATSAPP
+
+            await asyncio.sleep(0.05)
 
         self._record_selector_warning("voice_call_button")
         return CallAttemptResult.FAILED
@@ -875,6 +1060,51 @@ class PlaywrightWhatsAppController:
             return None
         png: bytes = await canvas.screenshot(type="png")
         return png
+
+    async def _wait_any_visible_selector(
+        self,
+        selectors: tuple[str, ...],
+        *,
+        timeout_ms: int = 1000,
+        poll_interval_sec: float = 0.03,
+    ) -> Any:
+        """Poll all CSS selectors simultaneously in one fast JS pass (~2ms per check)."""
+        if self._page is None or not selectors:
+            return None
+        sels = list(selectors)
+        deadline = asyncio.get_running_loop().time() + max(0.0, timeout_ms / 1000.0)
+        while True:
+            try:
+                res: dict[str, Any] = await self._page.evaluate(
+                    """(selectors) => {
+                        let unsupported = false;
+                        for (const sel of selectors) {
+                            try {
+                                const el = document.querySelector(sel);
+                                if (!el) continue;
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) {
+                                    return {matched: sel, unsupported: false};
+                                }
+                            } catch (_) {
+                                unsupported = true;
+                            }
+                        }
+                        return {matched: null, unsupported};
+                    }""",
+                    sels,
+                )
+            except Exception:
+                return None
+
+            matched = res.get("matched")
+            if matched:
+                return self._page.locator(str(matched)).first
+            if res.get("unsupported"):
+                return await self._first_visible(selectors, timeout_ms=max(100, timeout_ms))
+            if asyncio.get_running_loop().time() >= deadline:
+                return None
+            await asyncio.sleep(poll_interval_sec)
 
     async def _first_visible(self, selectors: tuple[str, ...], *, timeout_ms: int = 1000) -> Any:
         if self._page is None or not selectors:

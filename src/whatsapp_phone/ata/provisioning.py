@@ -6,7 +6,51 @@ from dataclasses import dataclass
 from pathlib import Path
 from xml.sax.saxutils import escape
 
-from whatsapp_phone.config import ATAConfig, AudioConfig
+from whatsapp_phone.config import (
+    DEFAULT_ATA_DIAL_PLAN,
+    LEGACY_DEFAULT_ATA_DIAL_PLAN,
+    ATAConfig,
+    AudioConfig,
+)
+
+
+def build_effective_dial_plan(
+    dial_plan: str,
+    *,
+    default_country_code: str = "+353",
+) -> str:
+    """Resolve the Grandstream HT801 v2 dial plan string (`P4200`).
+
+    When configured as ``"auto"`` (or the legacy generic wildcard default), builds a
+    country-aware dial plan with fixed-length national rules so standard phone numbers
+    and service codes (*0, **999) fire SIP INVITE immediately (0s wait) instead of
+    sitting on the inter-digit timeout, while still permitting 1-4 digit speed dials
+    and variable-length international numbers.
+    """
+    cleaned = dial_plan.strip()
+    if (
+        cleaned
+        and cleaned.lower() != DEFAULT_ATA_DIAL_PLAN
+        and cleaned != LEGACY_DEFAULT_ATA_DIAL_PLAN
+    ):
+        return cleaned
+
+    cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
+    if cc_digits == "1":
+        # NANP (+1): 10-digit & 11-digit numbers + service codes send immediately (0s);
+        # 1-4 digit speed dials & international (011/00) send after P85 timeout or '#'.
+        return (
+            "{ [2-9]xxxxxxxxx | 1[2-9]xxxxxxxxx | 011x+ | 00x+ "
+            "| *0 | **999 | x | xx | xxx | xxxx }"
+        )
+    if cc_digits == "353":
+        # Ireland (+353): 10-digit Irish mobiles (083/085/086/087/089) & service codes send
+        # immediately (0s); landlines, international (00), & speed dials use P85 or '#'.
+        return "{ 08[35679]xxxxxxx | 0[1-79]x+ | 00x+ | *0 | **999 | x | xx | xxx | xxxx }"
+    if cc_digits == "44":
+        # UK (+44): 11-digit mobiles (07...) & service codes send immediately (0s).
+        return "{ 07xxxxxxxxx | 0[12389]x+ | 00x+ | *0 | **999 | x | xx | xxx | xxxx }"
+    return "{ *0 | **999 | x+ | *x+ | **x+ | *xx*x+ }"
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,6 +65,7 @@ def build_ht801_provisioning_xml(
     ata_config: ATAConfig,
     audio_config: AudioConfig,
     *,
+    default_country_code: str = "+353",
     mac: str | None = None,
 ) -> str:
     """Generate a Grandstream HT801 v2 XML auto-provisioning configuration (cfg.xml).
@@ -36,7 +81,12 @@ def build_ht801_provisioning_xml(
     user = escape(ata_config.sip_user)
     password = escape(ata_config.sip_password)
     server = escape(sip_server)
-    dial_plan = escape(ata_config.dial_plan)
+    effective_dial_plan = build_effective_dial_plan(
+        ata_config.dial_plan,
+        default_country_code=default_country_code,
+    )
+    dial_plan = escape(effective_dial_plan)
+    no_key_timeout = max(1, min(15, int(ata_config.no_key_timeout_sec)))
 
     # Grandstream codec IDs: 8 = PCMA (G.711 A-law), 0 = PCMU (G.711 u-law)
     if audio_config.rtp_codec == "pcmu":
@@ -68,9 +118,9 @@ def build_ht801_provisioning_xml(
         "    <!-- Fast SIP Registration (2 min) for quick recovery after Pi restarts -->\n"
         "    <P31>1</P31>\n"
         "    <P32>2</P32>\n"
-        "    <!-- Dialing: '#' sends immediately, 4s timeout, disable local star codes -->\n"
+        f"    <!-- Dialing: '#' sends immediately, {no_key_timeout}s timeout -->\n"
         "    <P72>1</P72>\n"
-        "    <P85>4</P85>\n"
+        f"    <P85>{no_key_timeout}</P85>\n"
         "    <P191>0</P191>\n"
         f"    <P4200>{dial_plan}</P4200>\n"
         "    <!-- Preferred Vocoders: G.711 A-law / u-law -->\n"
@@ -78,8 +128,13 @@ def build_ht801_provisioning_xml(
         f"    <P58>{codec2}</P58>\n"
         "    <!-- RFC 2833 / 4733 DTMF -->\n"
         "    <P79>101</P79>\n"
-        "    <!-- Keep DHCP Option 66 provisioning enabled -->\n"
+        "    <!-- Auto-provisioning over direct Ethernet HTTP + instant SIP check-sync -->\n"
         "    <P145>1</P145>\n"
+        "    <P212>1</P212>\n"
+        f"    <P237>{escape(ata_config.server_ip)}/provision</P237>\n"
+        "    <P194>3</P194>\n"
+        "    <P193>60</P193>\n"
+        "    <P4428>1</P4428>\n"
         "  </config>\n"
         "</gs_provision>\n"
     )

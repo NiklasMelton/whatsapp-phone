@@ -7,6 +7,7 @@ WhatsAppPhone-Setup AP mode (192.168.4.1).
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import io
 import json
 import logging
@@ -19,7 +20,10 @@ from typing import Any
 
 from whatsapp_phone import get_version
 from whatsapp_phone.ata.interface import ATABackend
-from whatsapp_phone.ata.provisioning import build_ht801_provisioning_xml
+from whatsapp_phone.ata.provisioning import (
+    build_effective_dial_plan,
+    build_ht801_provisioning_xml,
+)
 from whatsapp_phone.audio import PromptPlayer
 from whatsapp_phone.config import AppConfig, ConfigStore, atomic_write_json
 from whatsapp_phone.speed_dial import SpeedDialStore, normalize_phone_number
@@ -123,6 +127,11 @@ class AppServices:
                 "sip_user": cfg.ata.sip_user,
                 "sip_password": cfg.ata.sip_password,
                 "dial_plan": cfg.ata.dial_plan,
+                "effective_dial_plan": build_effective_dial_plan(
+                    cfg.ata.dial_plan, default_country_code=cfg.default_country_code
+                ),
+                "no_key_timeout_sec": cfg.ata.no_key_timeout_sec,
+                "ata_config_in_sync": not self.ata_needs_reprovision(),
                 "options_interval_sec": cfg.ata.options_interval_sec,
             },
             "updater": updater_state,
@@ -178,7 +187,62 @@ class AppServices:
 
     def build_provisioning_xml(self, *, mac: str | None = None) -> str:
         cfg = self.config_store.load()
-        return build_ht801_provisioning_xml(cfg.ata, cfg.audio, mac=mac)
+        return build_ht801_provisioning_xml(
+            cfg.ata,
+            cfg.audio,
+            default_country_code=cfg.default_country_code,
+            mac=mac,
+        )
+
+    def provision_xml_hash(self) -> str:
+        """Stable SHA-256 hash of the logical HT801 v2 provisioning XML (independent of MAC)."""
+        canonical = self.build_provisioning_xml(mac=None).encode("utf-8")
+        return hashlib.sha256(canonical).hexdigest()
+
+    def record_ata_provisioned_hash(self) -> str:
+        """Persist the latest provisioning hash fetched by the HT801 v2."""
+        digest = self.provision_xml_hash()
+        atomic_write_json(
+            self.state_dir / "ata_provision_hash.json",
+            {"sha256": digest, "fetched_at": int(time.time())},
+        )
+        return digest
+
+    def read_ata_provisioned_hash(self) -> str | None:
+        path = self.state_dir / "ata_provision_hash.json"
+        if not path.is_file():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            val = raw.get("sha256") if isinstance(raw, dict) else None
+            return str(val) if val else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def ata_needs_reprovision(self) -> bool:
+        return self.read_ata_provisioned_hash() != self.provision_xml_hash()
+
+    async def sync_ata_config(
+        self,
+        *,
+        force: bool = False,
+        reboot: bool = False,
+    ) -> tuple[bool, str]:
+        """Trigger immediate HT801 v2 config re-fetch via SIP NOTIFY (Event: check-sync)."""
+        if self.orchestrator.is_busy_for_update:
+            return False, "Cannot sync HT801 v2 while a call is active."
+        if not self.ata.status().registered:
+            return False, "Grandstream HT801 v2 is not registered yet."
+        if not force and not self.ata_needs_reprovision():
+            return True, "HT801 v2 configuration is already up to date."
+        accepted = await self.ata.request_reprovision(reboot=reboot)
+        if accepted:
+            return True, "Sent config sync command to HT801 v2 over Ethernet."
+        return (
+            False,
+            "HT801 v2 did not accept SIP check-sync yet (use USB Power-Cycle once to apply "
+            "the updated provisioning profile, after which future updates sync automatically).",
+        )
 
     def _read_updater_state(self) -> dict[str, Any]:
         path = self.state_dir / "updater_state.json"
@@ -249,6 +313,8 @@ class AppServices:
             dp = str(updates["dial_plan"]).strip()
             if dp:
                 cfg.ata.dial_plan = dp
+        if "no_key_timeout_sec" in updates:
+            cfg.ata.no_key_timeout_sec = max(1, min(15, int(updates["no_key_timeout_sec"])))
         if "options_interval_sec" in updates:
             cfg.ata.options_interval_sec = max(
                 5.0, min(120.0, float(updates["options_interval_sec"]))
@@ -334,8 +400,11 @@ def create_app(services: AppServices) -> Any:
 
     # --- Grandstream HT801 v2 HTTP Auto-Provisioning (DHCP Option 66 / 160) ---
     @app.get("/provision/cfg.xml")
-    async def provision_ht801_generic() -> Response:
+    async def provision_ht801_generic(request: Request) -> Response:
         xml_body = services.build_provisioning_xml()
+        ua = str(request.headers.get("user-agent", "")).lower()
+        if not ua.startswith("mozilla/"):
+            services.record_ata_provisioned_hash()
         return Response(
             content=xml_body,
             media_type="application/xml",
@@ -343,8 +412,11 @@ def create_app(services: AppServices) -> Any:
         )
 
     @app.get("/provision/cfg{mac}.xml")
-    async def provision_ht801_mac(mac: str) -> Response:
+    async def provision_ht801_mac(mac: str, request: Request) -> Response:
         xml_body = services.build_provisioning_xml(mac=mac)
+        ua = str(request.headers.get("user-agent", "")).lower()
+        if not ua.startswith("mozilla/"):
+            services.record_ata_provisioned_hash()
         return Response(
             content=xml_body,
             media_type="application/xml",
@@ -384,9 +456,49 @@ def create_app(services: AppServices) -> Any:
                 "sip_user": cfg.ata.sip_user,
                 "sip_password": cfg.ata.sip_password,
                 "dial_plan": cfg.ata.dial_plan,
+                "effective_dial_plan": build_effective_dial_plan(
+                    cfg.ata.dial_plan, default_country_code=cfg.default_country_code
+                ),
+                "no_key_timeout_sec": cfg.ata.no_key_timeout_sec,
+                "config_in_sync": not services.ata_needs_reprovision(),
                 "config_url": f"http://{cfg.ata.server_ip}/provision/cfg.xml",
             },
         }
+
+    @app.post("/api/ata/resync")
+    async def api_ata_resync(payload: dict[str, Any] | None = None) -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={"ok": False, "message": "Cannot sync HT801 v2 while a call is active."},
+            )
+        reboot = bool((payload or {}).get("reboot", False))
+        ok, message = await services.sync_ata_config(force=True, reboot=reboot)
+        return JSONResponse(
+            status_code=200 if ok else 503,
+            content={"ok": ok, "message": message},
+        )
+
+    @app.post("/api/ata/usb-power-cycle")
+    async def api_ata_usb_power_cycle() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "message": "Cannot power-cycle HT801 v2 while a call is active.",
+                },
+            )
+        services.trigger_system_action("power_cycle_ata_usb")
+        return JSONResponse(
+            content={
+                "ok": True,
+                "message": (
+                    "Power-cycling Raspberry Pi USB-A ports for 3 seconds to reboot HT801 v2 "
+                    "(re-registers in ~20 seconds)..."
+                ),
+            }
+        )
 
     # --- WhatsApp Linking (8-char code & QR) ---
     @app.post("/api/whatsapp/pair-code")
@@ -455,6 +567,8 @@ def create_app(services: AppServices) -> Any:
         cfg = services.config_store.load()
         cfg.default_country_code = f"+{digits}"
         services.save_config(cfg)
+        if not services.orchestrator.is_busy_for_update and services.ata.status().registered:
+            asyncio.create_task(services.sync_ata_config())
         return {"default_country_code": cfg.default_country_code}
 
     @app.post("/api/settings/audio")
@@ -594,6 +708,8 @@ def create_app(services: AppServices) -> Any:
             cfg = services.update_advanced_config(payload)
         except (ValueError, TypeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if not services.orchestrator.is_busy_for_update and services.ata.status().registered:
+            asyncio.create_task(services.sync_ata_config())
         return {"ok": True, "config": cfg.to_dict()}
 
     @app.get("/api/advanced/selectors")

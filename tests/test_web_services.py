@@ -118,6 +118,20 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert ata_st.status_code == 200
     assert ata_st.json()["handset"]["registered"] is True
     assert ata_st.json()["provisioning"]["server_ip"] == "10.77.0.1"
+    assert ata_st.json()["provisioning"]["config_in_sync"] is True
+
+    # Changing config marks ATA pending sync; /api/ata/resync & /api/ata/usb-power-cycle work
+    client.post("/api/settings/country-code", json={"default_country_code": "+1"})
+    assert services.ata_needs_reprovision() is True
+    resync = client.post("/api/ata/resync")
+    assert resync.status_code == 200
+    assert resync.json()["ok"] is True
+
+    usb_cycle = client.post("/api/ata/usb-power-cycle")
+    assert usb_cycle.status_code == 200
+    assert usb_cycle.json()["ok"] is True
+    sys_cmd = json.loads((tmp_path / "system_command.json").read_text(encoding="utf-8"))
+    assert sys_cmd["action"] == "power_cycle_ata_usb"
 
     # Test ring
     ring = client.post("/api/handset/test-ring")

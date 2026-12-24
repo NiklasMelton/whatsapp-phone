@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import shutil
 import signal
 import time
 from pathlib import Path
@@ -81,6 +82,8 @@ async def run_watchdog(*, state_dir: Path | None = None) -> None:
                     )
                 elif sys_action == "reboot":
                     await asyncio.create_subprocess_exec("systemctl", "reboot")
+                elif sys_action == "power_cycle_ata_usb":
+                    await _power_cycle_pi_usb_ports()
             except Exception as exc:
                 logger.exception("Error processing system IPC command: %s", exc)
 
@@ -135,6 +138,41 @@ async def run_watchdog(*, state_dir: Path | None = None) -> None:
         await asyncio.sleep(0.5)
 
     await wifi.stop_ap_mode_privileged()
+
+
+async def _power_cycle_pi_usb_ports(off_seconds: float = 3.0) -> None:
+    """Power-cycle Raspberry Pi 4B USB-A VBUS (both USB 2.0 hub 1-1 and USB 3.0 hub 2)."""
+    uhubctl = shutil.which("uhubctl")
+    if not uhubctl:
+        logger.error("Cannot power-cycle HT801 USB port: uhubctl is not installed")
+        return
+
+    async def _set_hub(location: str, state: str) -> None:
+        proc = await asyncio.create_subprocess_exec(
+            uhubctl,
+            "-l",
+            location,
+            "-a",
+            state,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        _, stderr = await proc.communicate()
+        if proc.returncode != 0:
+            err = stderr.decode("utf-8", errors="ignore").strip()
+            logger.warning(
+                "uhubctl -l %s -a %s exited %d: %s", location, state, proc.returncode, err
+            )
+
+    logger.warning("Power-cycling Raspberry Pi USB-A ports via uhubctl for %.1fs", off_seconds)
+    try:
+        await _set_hub("1-1", "0")
+        await _set_hub("2", "0")
+        await asyncio.sleep(max(1.0, off_seconds))
+    finally:
+        await _set_hub("1-1", "1")
+        await _set_hub("2", "1")
+    logger.info("Restored Raspberry Pi USB-A power via uhubctl")
 
 
 def main() -> None:

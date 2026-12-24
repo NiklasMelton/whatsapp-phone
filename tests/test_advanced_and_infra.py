@@ -131,6 +131,7 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
             "ata_server_ip": "10.77.0.1",
             "sip_port": 5062,
             "sip_user": "1002",
+            "no_key_timeout_sec": 3,
             "options_interval_sec": 20.0,
             "auto_upgrade_chromium": False,
             "github_repo": "Niklasmelton/whatsapp-phone",
@@ -139,6 +140,7 @@ def test_advanced_config_and_hot_selector_override(tmp_path: Path) -> None:
     assert updated.audio.rtp_codec == "pcmu"
     assert updated.ata.sip_port == 5062
     assert updated.ata.sip_user == "1002"
+    assert updated.ata.no_key_timeout_sec == 3
     assert updated.ata.options_interval_sec == 20.0
     assert updated.updater.auto_upgrade_chromium is False
 

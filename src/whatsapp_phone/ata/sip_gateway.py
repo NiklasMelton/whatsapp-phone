@@ -33,6 +33,7 @@ from whatsapp_phone.ata.sip_message import (
     DEFAULT_DTMF_PT,
     SipRequest,
     SipResponse,
+    build_digest_authorization,
     build_digest_challenge,
     build_sdp,
     ensure_tag,
@@ -142,6 +143,10 @@ class GrandstreamSIPGateway:
         self._options_cseq: int = 1
         self._pending_options_call_id: str | None = None
         self._missed_options: int = 0
+        self._notify_cseq: int = 1
+        self._pending_notify_call_id: str | None = None
+        self._pending_notify_future: asyncio.Future[SipResponse] | None = None
+        self._notify_lock = asyncio.Lock()
 
         self._ethernet_link_up: bool = False
         self._dhcp_lease_ip: str | None = None
@@ -426,6 +431,146 @@ class GrandstreamSIPGateway:
                 elif not active.cancel_sent:
                     active.cancel_sent = True
                     self._send_cancel(active)
+
+    async def request_reprovision(
+        self,
+        *,
+        reboot: bool = False,
+        timeout_sec: float = 3.0,
+    ) -> bool:
+        """Send SIP NOTIFY (Event: check-sync) so HT801 v2 re-fetches cfg.xml over HTTP.
+
+        Automatically retries with RFC 2617 MD5 Digest Authorization if the HT801 v2
+        challenges the NOTIFY with 401/407 (e.g. before <P4428>1</P4428> is applied).
+        """
+        reg = self._registration
+        if reg is None or reg.expires_at <= time.monotonic():
+            logger.warning("Cannot trigger HT801 v2 re-provision: ATA is not registered")
+            return False
+        if self._dialog is not None:
+            logger.info("Deferring HT801 v2 re-provision while a call is active")
+            return False
+
+        event_hdr = "check-sync;reboot=true" if reboot else "check-sync"
+        local_ip = self._resolve_local_ip_for_peer(reg.ata_ip)
+        host_port = f"{local_ip}:{self._bound_port}"
+        call_id = f"sync-{generate_token(6)}@{local_ip}"
+        from_hdr = f"<sip:whatsapp-phone@{local_ip}>;tag={generate_token(6)}"
+        to_hdr = f"<sip:{reg.user}@{reg.ata_ip}>"
+        dest = (reg.ata_ip, reg.ata_port)
+
+        async with self._notify_lock:
+            resp = await self._send_notify_and_wait(
+                uri=reg.contact_uri,
+                host_port=host_port,
+                from_hdr=from_hdr,
+                to_hdr=to_hdr,
+                call_id=call_id,
+                event_hdr=event_hdr,
+                dest=dest,
+                timeout_sec=timeout_sec,
+            )
+            if resp is None:
+                logger.warning("HT801 v2 did not respond to SIP NOTIFY (%s)", event_hdr)
+                return False
+
+            if resp.status_code in {401, 407}:
+                challenge_hdr = (
+                    resp.get_header("www-authenticate")
+                    or resp.get_header("proxy-authenticate")
+                    or ""
+                )
+                auth_header_name = (
+                    "Proxy-Authorization" if resp.status_code == 407 else "Authorization"
+                )
+                auth_val = build_digest_authorization(
+                    challenge_hdr,
+                    method="NOTIFY",
+                    username=reg.user or self.ata_config.sip_user,
+                    password=self.ata_config.sip_password,
+                    uri=reg.contact_uri,
+                )
+                if auth_val is None:
+                    logger.warning(
+                        "HT801 v2 challenged SIP NOTIFY with %d but Digest header was unparseable",
+                        resp.status_code,
+                    )
+                    return False
+                resp = await self._send_notify_and_wait(
+                    uri=reg.contact_uri,
+                    host_port=host_port,
+                    from_hdr=from_hdr,
+                    to_hdr=to_hdr,
+                    call_id=call_id,
+                    event_hdr=event_hdr,
+                    dest=dest,
+                    timeout_sec=timeout_sec,
+                    extra_headers=[(auth_header_name, auth_val)],
+                )
+                if resp is None:
+                    logger.warning("HT801 v2 did not respond to authenticated SIP NOTIFY")
+                    return False
+
+            if 200 <= resp.status_code < 300:
+                logger.info(
+                    "HT801 v2 accepted SIP NOTIFY (%s) with %d %s",
+                    event_hdr,
+                    resp.status_code,
+                    resp.reason,
+                )
+                return True
+
+            logger.warning(
+                "HT801 v2 rejected SIP NOTIFY (%s) with %d %s",
+                event_hdr,
+                resp.status_code,
+                resp.reason,
+            )
+            return False
+
+    async def _send_notify_and_wait(
+        self,
+        *,
+        uri: str,
+        host_port: str,
+        from_hdr: str,
+        to_hdr: str,
+        call_id: str,
+        event_hdr: str,
+        dest: tuple[str, int],
+        timeout_sec: float,
+        extra_headers: list[tuple[str, str]] | None = None,
+    ) -> SipResponse | None:
+        self._notify_cseq += 1
+        branch = f"z9hG4bK{generate_token(8)}"
+        headers: list[tuple[str, str]] = [
+            ("Via", f"SIP/2.0/UDP {host_port};branch={branch};rport"),
+            ("Max-Forwards", "70"),
+            ("From", from_hdr),
+            ("To", to_hdr),
+            ("Call-ID", call_id),
+            ("CSeq", f"{self._notify_cseq} NOTIFY"),
+            ("Contact", f"<sip:whatsapp-phone@{host_port}>"),
+            ("Event", event_hdr),
+            ("Subscription-State", "terminated"),
+        ]
+        if extra_headers:
+            headers.extend(extra_headers)
+        req = SipRequest(method="NOTIFY", uri=uri, headers=headers)
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[SipResponse] = loop.create_future()
+        self._pending_notify_call_id = call_id
+        self._pending_notify_future = fut
+        try:
+            self._send_bytes(req.to_bytes(), dest)
+            return await asyncio.wait_for(fut, timeout=timeout_sec)
+        except TimeoutError:
+            return None
+        finally:
+            if self._pending_notify_future is fut:
+                self._pending_notify_future = None
+                self._pending_notify_call_id = None
 
     # --- Incoming SIP Datagram Dispatch ---
 
@@ -729,6 +874,13 @@ class GrandstreamSIPGateway:
             self._missed_options = 0
             if self._registration is not None:
                 self._registration.last_seen = time.monotonic()
+            return
+
+        # NOTIFY check-sync response
+        if method == "NOTIFY" and resp.call_id == self._pending_notify_call_id:
+            fut = self._pending_notify_future
+            if fut is not None and not fut.done():
+                fut.set_result(resp)
             return
 
         # Test ring responses (isolated from CallOrchestrator)

@@ -47,7 +47,8 @@
         <li>If your HT801 v2 was previously configured manually, either factory-reset it (dial <code>***</code> then <code>99</code>) or configure <strong>FXS Port</strong> manually with:
           Primary SIP Server <code>{{ status.settings.ata_server_ip }}</code>,
           SIP User ID <code>{{ status.settings.sip_user }}</code> (no password required by default),
-          Dial Plan <code>{{ status.settings.dial_plan }}</code>.
+          Dial Plan <code>{{ status.settings.effective_dial_plan }}</code>,
+          No Key Entry Timeout <code>{{ status.settings.no_key_timeout_sec }}s</code>.
         </li>
       </ol>
       <div class="btn-row">
@@ -194,8 +195,11 @@
             <label>SIP Auth Password (optional)
               <input type="text" id="adv-sip-pass" placeholder="Leave blank for open local link" value="{{ status.settings.sip_password }}">
             </label>
-            <label>HT801 v2 Dial Plan
+            <label>HT801 v2 Dial Plan (<code>auto</code> for instant local dialing)
               <input type="text" id="adv-dial-plan" value="{{ status.settings.dial_plan }}">
+            </label>
+            <label>HT801 v2 Dial Timeout (sec)
+              <input type="number" min="1" max="15" id="adv-no-key-timeout" value="{{ status.settings.no_key_timeout_sec }}">
             </label>
             <label>SIP Keepalive Interval (sec)
               <input type="number" step="1" min="5" max="120" id="adv-options-interval" value="{{ status.settings.options_interval_sec }}">
@@ -233,6 +237,8 @@
         <h3>Network &amp; ATA Status</h3>
         <div id="adv-ata-details" class="hint">Loading Grandstream HT801 v2 link details...</div>
         <div class="btn-row" style="margin-top: 10px;">
+          <button type="button" id="btn-ata-resync" class="btn">Sync HT801 Config Now</button>
+          <button type="button" id="btn-ata-usb-cycle" class="btn">Power-Cycle HT801 (USB)</button>
           <button type="button" id="btn-forget-wifi" class="btn danger">Forget Wi-Fi &amp; Start Setup Hotspot</button>
         </div>
         <div id="adv-conn-msg" class="feedback"></div>

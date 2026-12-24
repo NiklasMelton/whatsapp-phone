@@ -131,6 +131,7 @@ async def run_daemon(
 
     server_task = asyncio.create_task(server.serve())
     stop_task = asyncio.create_task(stop_event.wait())
+    ata_sync_task = asyncio.create_task(_ata_provision_sync_loop(services, stop_event))
     try:
         done, pending = await asyncio.wait(
             {server_task, stop_task}, return_when=asyncio.FIRST_COMPLETED
@@ -141,9 +142,42 @@ async def run_daemon(
         for task in pending:
             task.cancel()
     finally:
+        ata_sync_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await ata_sync_task
         await whatsapp.stop()
         await ata.stop()
         logger.info("whatsapp-phone daemon stopped cleanly")
+
+
+async def _ata_provision_sync_loop(services: AppServices, stop_event: asyncio.Event) -> None:
+    """Push SIP check-sync automatically when cfg.xml changes after an update or settings edit."""
+    last_attempted_hash: str | None = None
+    last_attempt_ts: float = 0.0
+    retry_interval_sec = 300.0
+    while not stop_event.is_set():
+        await asyncio.sleep(15.0)
+        if stop_event.is_set():
+            return
+        try:
+            if services.orchestrator.is_busy_for_update:
+                continue
+            if not services.ata.status().registered:
+                continue
+            if not services.ata_needs_reprovision():
+                continue
+            cur_hash = services.provision_xml_hash()
+            now = asyncio.get_running_loop().time()
+            if cur_hash == last_attempted_hash and (now - last_attempt_ts) < retry_interval_sec:
+                continue
+            last_attempted_hash = cur_hash
+            last_attempt_ts = now
+            ok, msg = await services.sync_ata_config()
+            logger.info("Automatic HT801 v2 config sync -> ok=%s (%s)", ok, msg)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Error in automatic HT801 v2 provisioning sync loop")
 
 
 def main() -> None:

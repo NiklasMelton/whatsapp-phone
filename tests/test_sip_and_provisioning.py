@@ -16,6 +16,7 @@ from whatsapp_phone.ata.interface import (
     HangupCommandEvent,
 )
 from whatsapp_phone.ata.provisioning import (
+    build_effective_dial_plan,
     build_ht801_provisioning_xml,
     read_dhcp_leases,
     read_ethernet_carrier,
@@ -28,6 +29,8 @@ from whatsapp_phone.ata.sip_message import (
     PT_PCMU,
     SipRequest,
     SipResponse,
+    build_digest_authorization,
+    build_digest_challenge,
     build_sdp,
     parse_sdp,
     parse_sip_message,
@@ -151,8 +154,38 @@ def test_ht801_provisioning_xml_and_dhcp_lease_parsing(tmp_path: Path) -> None:
     assert cfg_node.findtext("P34") == "pw<1>&2"
     assert cfg_node.findtext("P57") == "0"
     assert cfg_node.findtext("P58") == "8"
+    assert cfg_node.findtext("P85") == "2"
     assert cfg_node.findtext("P191") == "0"
-    assert "**x+" in (cfg_node.findtext("P4200") or "")
+    assert cfg_node.findtext("P212") == "1"
+    assert cfg_node.findtext("P237") == "10.77.0.1/provision"
+    assert cfg_node.findtext("P194") == "3"
+    assert cfg_node.findtext("P193") == "60"
+    assert cfg_node.findtext("P4428") == "1"
+    p4200_ie = cfg_node.findtext("P4200") or ""
+    assert "08[35679]xxxxxxx" in p4200_ie
+    assert "**999" in p4200_ie
+
+    # NANP (+1) auto dial plan enables 0s immediate send for 10/11-digit numbers
+    xml_us = build_ht801_provisioning_xml(
+        ATAConfig(no_key_timeout_sec=1),
+        audio_cfg,
+        default_country_code="+1",
+    )
+    cfg_us = ElementTree.fromstring(xml_us).find("config")
+    assert cfg_us is not None
+    assert cfg_us.findtext("P85") == "1"
+    p4200_us = cfg_us.findtext("P4200") or ""
+    assert "[2-9]xxxxxxxxx" in p4200_us
+    assert "1[2-9]xxxxxxxxx" in p4200_us
+    assert "011x+" in p4200_us
+
+    # Other countries, legacy default migration, and custom overrides
+    assert "07xxxxxxxxx" in build_effective_dial_plan("auto", default_country_code="+44")
+    assert "x+" in build_effective_dial_plan("auto", default_country_code="+49")
+    assert "[2-9]xxxxxxxxx" in build_effective_dial_plan(
+        "{ x+ | *x+ | **x+ | *xx*x+ }", default_country_code="+1"
+    )
+    assert build_effective_dial_plan("{ 911 | x+ }", default_country_code="+1") == "{ 911 | x+ }"
 
     # DHCP leases file parsing
     leases_path = tmp_path / "leases"
@@ -454,6 +487,140 @@ def test_default_open_local_link_accepts_any_user_without_password() -> None:
         assert st.registered is True
         assert st.sip_user == "landline"
         assert st.ata_ip == "10.77.0.10"
+        await gw.stop()
+
+    asyncio.run(_run())
+
+
+def test_sip_notify_check_sync_direct_and_401_digest_retry() -> None:
+    async def _run() -> None:
+        ata_cfg = ATAConfig(
+            server_ip="10.77.0.1",
+            sip_bind_host="10.77.0.1",
+            sip_port=5060,
+            sip_user="1001",
+            sip_password="sync-password",
+            options_interval_sec=60.0,
+        )
+        gw = GrandstreamSIPGateway(ata_cfg, AudioConfig(), enable_rtp_bridge=False)
+        tx = _InMemoryUdpTransport()
+        gw._transport = tx  # type: ignore[assignment]
+        ata_addr = ("10.77.0.10", 5060)
+
+        # Register the ATA first
+        reg1 = SipRequest(
+            method="REGISTER",
+            uri="sip:10.77.0.1:5060",
+            headers=[
+                ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKsync1;rport"),
+                ("From", "<sip:1001@10.77.0.1>;tag=sync1"),
+                ("To", "<sip:1001@10.77.0.1>"),
+                ("Call-ID", "sync-reg@10.77.0.10"),
+                ("CSeq", "1 REGISTER"),
+                ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                ("Expires", "120"),
+            ],
+        )
+        await gw._handle_datagram(reg1.to_bytes(), ata_addr)
+        r401, _ = tx.pop_msg()
+        assert isinstance(r401, SipResponse)
+        m_nonce = re.search(r'nonce="([^"]+)"', r401.get_header("www-authenticate") or "")
+        assert m_nonce is not None
+        auth_reg = build_digest_authorization(
+            r401.get_header("www-authenticate") or "",
+            method="REGISTER",
+            username="1001",
+            password="sync-password",
+            uri="sip:10.77.0.1:5060",
+        )
+        assert auth_reg is not None
+        reg2 = SipRequest(
+            method="REGISTER",
+            uri="sip:10.77.0.1:5060",
+            headers=[
+                ("Via", "SIP/2.0/UDP 10.77.0.10:5060;branch=z9hG4bKsync2;rport"),
+                ("From", "<sip:1001@10.77.0.1>;tag=sync1"),
+                ("To", "<sip:1001@10.77.0.1>"),
+                ("Call-ID", "sync-reg@10.77.0.10"),
+                ("CSeq", "2 REGISTER"),
+                ("Authorization", auth_reg),
+                ("Contact", "<sip:1001@10.77.0.10:5060>"),
+                ("Expires", "120"),
+            ],
+        )
+        await gw._handle_datagram(reg2.to_bytes(), ata_addr)
+        r200, _ = tx.pop_msg()
+        assert isinstance(r200, SipResponse) and r200.status_code == 200
+
+        # 1. Direct 200 OK to SIP NOTIFY Event: check-sync
+        task1 = asyncio.create_task(gw.request_reprovision(reboot=False, timeout_sec=2.0))
+        await asyncio.sleep(0.01)
+        notify1, dest = tx.pop_msg()
+        assert dest == ata_addr
+        assert isinstance(notify1, SipRequest)
+        assert notify1.method == "NOTIFY"
+        assert notify1.get_header("event") == "check-sync"
+
+        ok1 = SipResponse(
+            status_code=200,
+            reason="OK",
+            headers=[
+                *[("Via", v) for v in notify1.via_headers],
+                ("From", notify1.from_header),
+                ("To", f"{notify1.to_header};tag=ata-n1"),
+                ("Call-ID", notify1.call_id),
+                ("CSeq", notify1.get_header("cseq") or "2 NOTIFY"),
+            ],
+        )
+        await gw._handle_datagram(ok1.to_bytes(), ata_addr)
+        assert await task1 is True
+
+        # 2. HT801 challenges NOTIFY with 401 -> gateway auto-retries with MD5 Digest -> 200 OK
+        task2 = asyncio.create_task(gw.request_reprovision(reboot=True, timeout_sec=2.0))
+        await asyncio.sleep(0.01)
+        notify2, _ = tx.pop_msg()
+        assert isinstance(notify2, SipRequest)
+        assert notify2.get_header("event") == "check-sync;reboot=true"
+
+        challenge = SipResponse(
+            status_code=401,
+            reason="Unauthorized",
+            headers=[
+                *[("Via", v) for v in notify2.via_headers],
+                ("From", notify2.from_header),
+                ("To", f"{notify2.to_header};tag=ata-n2"),
+                ("Call-ID", notify2.call_id),
+                ("CSeq", notify2.get_header("cseq") or "3 NOTIFY"),
+                ("WWW-Authenticate", build_digest_challenge("ht801", "nonce1234")),
+            ],
+        )
+        await gw._handle_datagram(challenge.to_bytes(), ata_addr)
+        await asyncio.sleep(0.01)
+
+        notify2_auth, _ = tx.pop_msg()
+        assert isinstance(notify2_auth, SipRequest)
+        auth_hdr = notify2_auth.get_header("authorization") or ""
+        assert verify_digest_auth(
+            auth_hdr,
+            method="NOTIFY",
+            expected_user="1001",
+            password="sync-password",
+            realm="ht801",
+            valid_nonces={"nonce1234"},
+        )
+        ok2 = SipResponse(
+            status_code=200,
+            reason="OK",
+            headers=[
+                *[("Via", v) for v in notify2_auth.via_headers],
+                ("From", notify2_auth.from_header),
+                ("To", f"{notify2_auth.to_header};tag=ata-n2"),
+                ("Call-ID", notify2_auth.call_id),
+                ("CSeq", notify2_auth.get_header("cseq") or "4 NOTIFY"),
+            ],
+        )
+        await gw._handle_datagram(ok2.to_bytes(), ata_addr)
+        assert await task2 is True
         await gw.stop()
 
     asyncio.run(_run())

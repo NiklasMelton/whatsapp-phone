@@ -35,7 +35,7 @@ apt-get install -y --no-install-recommends \
   pulseaudio-utils libpulse-dev \
   chromium xvfb fonts-dejavu-core \
   network-manager dnsmasq-base avahi-daemon \
-  espeak-ng curl ca-certificates
+  espeak-ng uhubctl curl ca-certificates
 
 # Only install zram-tools if the OS doesn't already provide zram swap (e.g. Pi OS Trixie rpi-swap)
 if ! swapon --show 2>/dev/null | grep -qi zram; then

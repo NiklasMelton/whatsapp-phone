@@ -52,7 +52,7 @@
     });
   });
 
-  function renderAtaStatus(handset) {
+  function renderAtaStatus(handset, settings) {
     const handsetCard = $("card-handset");
     const registered = Boolean(handset.registered);
     const linkUp = Boolean(handset.ethernet_link_up);
@@ -100,6 +100,9 @@
       if (handset.ata_mac) parts.push(`MAC: ${handset.ata_mac}`);
       if (handset.user_agent) parts.push(`UA: ${handset.user_agent}`);
       if (handset.media_active) parts.push(`RTP: Active (${handset.codec || "G.711"})`);
+      if (settings && typeof settings.ata_config_in_sync === "boolean") {
+        parts.push(`Config: ${settings.ata_config_in_sync ? "In Sync" : "Pending Sync"}`);
+      }
       advDetails.textContent = parts.join(" | ");
     }
   }
@@ -117,7 +120,7 @@
         : (s.wifi.ap_mode ? "Setup Hotspot" : "Offline");
       $("stat-wifi-sub").textContent = s.wifi.ip_address || "Not connected";
 
-      renderAtaStatus(s.handset || {});
+      renderAtaStatus(s.handset || {}, s.settings || {});
 
       const waCard = $("card-wa");
       const linkState = s.whatsapp.link_state || "disconnected";
@@ -381,6 +384,7 @@
           sip_user: $("adv-sip-user").value,
           sip_password: $("adv-sip-pass").value,
           dial_plan: $("adv-dial-plan").value,
+          no_key_timeout_sec: Number($("adv-no-key-timeout").value),
           options_interval_sec: Number($("adv-options-interval").value),
           github_repo: $("adv-github-repo").value,
           check_hour_local: Number($("adv-check-hour").value),
@@ -444,6 +448,30 @@
       $("adv-config-msg").textContent = res.message;
     } catch (err) {
       $("adv-config-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-ata-resync").addEventListener("click", async () => {
+    $("adv-conn-msg").textContent = "Sending SIP check-sync to HT801 v2...";
+    try {
+      const res = await api("/api/ata/resync", { method: "POST" });
+      $("adv-conn-msg").textContent = res.message;
+      refreshStatus();
+    } catch (err) {
+      $("adv-conn-msg").textContent = err.message;
+    }
+  });
+
+  $("btn-ata-usb-cycle").addEventListener("click", async () => {
+    if (!confirm("Power-cycle the Raspberry Pi USB-A ports for 3 seconds to reboot the HT801 v2?")) {
+      return;
+    }
+    $("adv-conn-msg").textContent = "Power-cycling HT801 v2 via Pi USB ports...";
+    try {
+      const res = await api("/api/ata/usb-power-cycle", { method: "POST" });
+      $("adv-conn-msg").textContent = res.message;
+    } catch (err) {
+      $("adv-conn-msg").textContent = err.message;
     }
   });
 

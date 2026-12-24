@@ -319,6 +319,49 @@ def verify_digest_auth(
     return secrets.compare_digest(expected, response)
 
 
+def build_digest_authorization(
+    www_authenticate: str,
+    *,
+    method: str,
+    username: str,
+    password: str,
+    uri: str,
+    nc: str = "00000001",
+    cnonce: str | None = None,
+) -> str | None:
+    """Build an RFC 2617 MD5 Digest Authorization header from a 401/407 challenge."""
+    if not www_authenticate.lower().startswith("digest "):
+        return None
+    params = _parse_auth_params(www_authenticate)
+    realm = params.get("realm")
+    nonce = params.get("nonce")
+    if realm is None or not nonce:
+        return None
+
+    ha1 = hashlib.md5(f"{username}:{realm}:{password}".encode()).hexdigest()
+    ha2 = hashlib.md5(f"{method.upper()}:{uri}".encode()).hexdigest()
+
+    qop_raw = params.get("qop", "")
+    qop_tokens = [tok.strip().lower() for tok in qop_raw.split(",") if tok.strip()]
+    opaque = params.get("opaque")
+    opaque_part = f', opaque="{opaque}"' if opaque else ""
+
+    if "auth" in qop_tokens:
+        client_nonce = cnonce or generate_token(6)
+        resp = hashlib.md5(f"{ha1}:{nonce}:{nc}:{client_nonce}:auth:{ha2}".encode()).hexdigest()
+        return (
+            f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+            f'uri="{uri}", response="{resp}", algorithm=MD5, '
+            f'qop=auth, nc={nc}, cnonce="{client_nonce}"{opaque_part}'
+        )
+
+    resp = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+    return (
+        f'Digest username="{username}", realm="{realm}", nonce="{nonce}", '
+        f'uri="{uri}", response="{resp}", algorithm=MD5{opaque_part}'
+    )
+
+
 def parse_sdp(sdp: str) -> SdpOffer | None:
     """Parse connection IP, audio RTP port, offered payload types, and DTMF payload type."""
     conn_ip: str | None = None

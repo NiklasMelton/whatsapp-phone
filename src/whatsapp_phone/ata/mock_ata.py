@@ -37,6 +37,7 @@ class MockATABackend:
         self.last_incoming_caller: tuple[str, str] | None = None
         self.signal_log: list[str] = []
         self.test_ring_count = 0
+        self.reprovision_count = 0
 
     def set_event_callback(self, callback: ATAEventCallback) -> None:
         self._callback = callback
@@ -133,3 +134,10 @@ class MockATABackend:
         self.signal_log.append("TEST_RING")
         await asyncio.sleep(min(0.05, duration_sec))
         self.ringing = False
+
+    async def request_reprovision(self, *, reboot: bool = False) -> bool:
+        if not self._connected:
+            return False
+        self.reprovision_count += 1
+        self.signal_log.append("NOTIFY_CHECK_SYNC_REBOOT" if reboot else "NOTIFY_CHECK_SYNC")
+        return True

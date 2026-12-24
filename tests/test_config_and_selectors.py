@@ -22,6 +22,8 @@ def test_default_config_targets_ireland_and_ht801_defaults(tmp_path: Path) -> No
     assert cfg.ata.server_ip == "10.77.0.1"
     assert cfg.ata.sip_port == 5060
     assert cfg.ata.sip_user == "1001"
+    assert cfg.ata.dial_plan == "auto"
+    assert cfg.ata.no_key_timeout_sec == 2
     assert cfg.wifi.ap_ssid == "WhatsAppPhone-Setup"
     assert cfg.wifi.ap_ip == "192.168.4.1"
 
@@ -34,6 +36,7 @@ def test_atomic_config_roundtrip_and_bounds(tmp_path: Path) -> None:
     cfg.audio.rtp_codec = "pcmu"
     cfg.ata.sip_user = "2001"
     cfg.ata.sip_port = 5070
+    cfg.ata.no_key_timeout_sec = 3
     store.save(cfg)
 
     assert store.path.is_file()
@@ -47,6 +50,14 @@ def test_atomic_config_roundtrip_and_bounds(tmp_path: Path) -> None:
     assert reloaded.audio.rtp_codec == "pcmu"
     assert reloaded.ata.sip_user == "2001"
     assert reloaded.ata.sip_port == 5070
+    assert reloaded.ata.no_key_timeout_sec == 3
+
+    # Legacy wildcard dial plan migrates automatically to smart "auto"
+    migrated = AppConfig.from_dict(
+        {"ata": {"dial_plan": "{ x+ | *x+ | **x+ | *xx*x+ }", "no_key_timeout_sec": 0}}
+    )
+    assert migrated.ata.dial_plan == "auto"
+    assert migrated.ata.no_key_timeout_sec == 1
 
 
 def test_corrupted_config_falls_back_safely(tmp_path: Path) -> None:

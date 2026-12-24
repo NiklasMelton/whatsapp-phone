@@ -12,7 +12,8 @@ from typing import Any
 
 DEFAULT_STATE_DIR = Path("/var/lib/whatsapp-phone")
 DEFAULT_GITHUB_REPO = "Niklasmelton/whatsapp-phone"
-DEFAULT_ATA_DIAL_PLAN = "{ x+ | *x+ | **x+ | *xx*x+ }"
+LEGACY_DEFAULT_ATA_DIAL_PLAN = "{ x+ | *x+ | **x+ | *xx*x+ }"
+DEFAULT_ATA_DIAL_PLAN = "auto"
 
 
 def atomic_write_json(path: Path, payload: Any) -> None:
@@ -91,6 +92,7 @@ class ATAConfig:
     options_interval_sec: float = 15.0
     dhcp_lease_file: str = "/run/whatsapp-phone-ata-dhcp/leases"
     dial_plan: str = DEFAULT_ATA_DIAL_PLAN
+    no_key_timeout_sec: int = 2
 
 
 @dataclass(slots=True)
@@ -168,8 +170,8 @@ class AppConfig:
                 dhcp_lease_file=str(
                     ata_raw.get("dhcp_lease_file", "/run/whatsapp-phone-ata-dhcp/leases")
                 ),
-                dial_plan=str(ata_raw.get("dial_plan", DEFAULT_ATA_DIAL_PLAN)).strip()
-                or DEFAULT_ATA_DIAL_PLAN,
+                dial_plan=_migrate_dial_plan(str(ata_raw.get("dial_plan", DEFAULT_ATA_DIAL_PLAN))),
+                no_key_timeout_sec=max(1, min(15, int(ata_raw.get("no_key_timeout_sec", 2)))),
             ),
             wifi=WiFiConfig(
                 ap_ssid=str(wifi_raw.get("ap_ssid", "WhatsAppPhone-Setup")),
@@ -236,3 +238,10 @@ def _migrate_virtual_source(name: str) -> str:
     if not name or name == "whatsapp_handset_source":
         return "whatsapp_handset_mic"
     return name
+
+
+def _migrate_dial_plan(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or cleaned == LEGACY_DEFAULT_ATA_DIAL_PLAN:
+        return DEFAULT_ATA_DIAL_PLAN
+    return cleaned
