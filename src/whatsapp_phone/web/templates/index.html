@@ -135,10 +135,18 @@
     </section>
 
     <!-- Wi-Fi Setup -->
-    <section class="card">
+    <section class="card" id="section-wifi">
       <h2>Wi-Fi Settings</h2>
+      <div class="wifi-current {{ 'connected' if status.wifi.connected else ('ap' if status.wifi.ap_mode else 'offline') }}" id="wifi-current-box">
+        <div class="wifi-current-info">
+          <div class="stat-label" id="wifi-current-label">{{ "Currently Connected" if status.wifi.connected else ("Setup Hotspot Active" if status.wifi.ap_mode else "Not Connected") }}</div>
+          <div class="wifi-current-ssid" id="wifi-current-ssid">{{ (status.wifi.ssid or "Connected") if status.wifi.connected else ((status.wifi.ssid or status.settings.ap_ssid) if status.wifi.ap_mode else "No Wi-Fi network") }}</div>
+          <div class="stat-sub" id="wifi-current-ip">{{ (status.wifi.ip_address or "Connected") if status.wifi.connected else (((status.wifi.ip_address or status.settings.ap_ip) ~ " · Choose a home Wi-Fi network below") if status.wifi.ap_mode else "Connect to a Wi-Fi network below") }}</div>
+        </div>
+        <button type="button" id="btn-wifi-forget" class="btn danger{{ '' if status.wifi.connected else ' hidden' }}">Forget Network</button>
+      </div>
       <p class="hint">
-        If a new Wi-Fi password fails, the phone automatically returns to the <strong>WhatsAppPhone-Setup</strong> network so it can never get locked out.
+        Forgetting the current network disconnects Wi-Fi and turns on the <strong>{{ status.settings.ap_ssid }}</strong> setup hotspot. If a new Wi-Fi password fails, the phone automatically returns to the <strong>{{ status.settings.ap_ssid }}</strong> network so it can never get locked out.
       </p>
       <button type="button" id="btn-scan-wifi" class="btn">Scan Nearby Wi-Fi Networks</button>
       <form id="wifi-form" class="stack-form">

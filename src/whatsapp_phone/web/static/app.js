@@ -7,13 +7,20 @@
       ...opts,
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.detail || data.message || `HTTP ${res.status}`);
+    if (!res.ok) {
+      const err = new Error(data.detail || data.message || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
     return data;
   }
 
   let qrTabActive = false;
   let waIsLinked = false;
   let qrTimer = null;
+  let currentWifi = { connected: false, ap_mode: false, ssid: null, ip_address: null };
+  let wifiApSsid = "WhatsAppPhone-Setup";
+  let wifiApIp = "192.168.4.1";
 
   function loadQrNow() {
     if (waIsLinked) return;
@@ -107,18 +114,55 @@
     }
   }
 
+  function renderWifiStatus(wifi, settings) {
+    const w = wifi || {};
+    if (settings && settings.ap_ssid) wifiApSsid = settings.ap_ssid;
+    if (settings && settings.ap_ip) wifiApIp = settings.ap_ip;
+    currentWifi = {
+      connected: Boolean(w.connected),
+      ap_mode: Boolean(w.ap_mode),
+      ssid: w.ssid || null,
+      ip_address: w.ip_address || null,
+    };
+
+    const wifiCard = $("card-wifi");
+    wifiCard.className = "stat-card " + (currentWifi.connected ? "ok" : "warn");
+    $("stat-wifi").textContent = currentWifi.connected
+      ? (currentWifi.ssid || "Connected")
+      : (currentWifi.ap_mode ? "Setup Hotspot" : "Offline");
+    $("stat-wifi-sub").textContent = currentWifi.ip_address || "Not connected";
+
+    const box = $("wifi-current-box");
+    if (box) {
+      box.className = "wifi-current " + (
+        currentWifi.connected ? "connected" : (currentWifi.ap_mode ? "ap" : "offline")
+      );
+      if (currentWifi.connected) {
+        $("wifi-current-label").textContent = "Currently Connected";
+        $("wifi-current-ssid").textContent = currentWifi.ssid || "Connected";
+        $("wifi-current-ip").textContent = currentWifi.ip_address || "Connected";
+      } else if (currentWifi.ap_mode) {
+        $("wifi-current-label").textContent = "Setup Hotspot Active";
+        $("wifi-current-ssid").textContent = currentWifi.ssid || wifiApSsid;
+        $("wifi-current-ip").textContent =
+          `${currentWifi.ip_address || wifiApIp} · Choose a home Wi-Fi network below`;
+      } else {
+        $("wifi-current-label").textContent = "Not Connected";
+        $("wifi-current-ssid").textContent = "No Wi-Fi network";
+        $("wifi-current-ip").textContent = "Connect to a Wi-Fi network below";
+      }
+      const forgetBtn = $("btn-wifi-forget");
+      if (forgetBtn) forgetBtn.classList.toggle("hidden", !currentWifi.connected);
+    }
+  }
+
   // Live Status Polling
   async function refreshStatus() {
     try {
       const s = await api("/api/status");
       $("version-badge").textContent = "v" + s.version;
 
-      const wifiCard = $("card-wifi");
-      wifiCard.className = "stat-card " + (s.wifi.connected ? "ok" : "warn");
-      $("stat-wifi").textContent = s.wifi.connected
-        ? (s.wifi.ssid || "Connected")
-        : (s.wifi.ap_mode ? "Setup Hotspot" : "Offline");
-      $("stat-wifi-sub").textContent = s.wifi.ip_address || "Not connected";
+      renderWifiStatus(s.wifi || {}, s.settings || {});
 
       renderAtaStatus(s.handset || {}, s.settings || {});
 
@@ -283,6 +327,45 @@
   });
 
   // Wi-Fi
+  async function forgetWifiNetwork(msgEl, triggerBtn) {
+    const ssidLabel = currentWifi.connected && currentWifi.ssid
+      ? `"${currentWifi.ssid}"`
+      : "the saved Wi-Fi network";
+    const promptMsg =
+      `Forget ${ssidLabel} and start the ${wifiApSsid} hotspot? ` +
+      `You will disconnect from this page and need to join the ${wifiApSsid} Wi-Fi network.`;
+    if (!confirm(promptMsg)) return;
+
+    if (triggerBtn) triggerBtn.disabled = true;
+    msgEl.textContent = `Forgetting ${ssidLabel} and starting setup hotspot...`;
+    try {
+      const res = await api("/api/wifi/forget", { method: "POST" });
+      msgEl.textContent = res.message;
+      if (res.wifi) renderWifiStatus(res.wifi);
+      refreshStatus();
+    } catch (err) {
+      if (err && typeof err.status === "number") {
+        msgEl.textContent = err.message;
+      } else {
+        // Dropping the current Wi-Fi to start the AP interrupts the in-flight HTTP response
+        renderWifiStatus({
+          connected: false,
+          ap_mode: true,
+          ssid: wifiApSsid,
+          ip_address: wifiApIp,
+        });
+        msgEl.textContent =
+          `Wi-Fi forgotten and setup hotspot started. Connect your phone or computer to '${wifiApSsid}' and open http://${wifiApIp}.`;
+      }
+    } finally {
+      if (triggerBtn) triggerBtn.disabled = false;
+    }
+  }
+
+  $("btn-wifi-forget").addEventListener("click", () => {
+    forgetWifiNetwork($("wifi-msg"), $("btn-wifi-forget"));
+  });
+
   $("btn-scan-wifi").addEventListener("click", async () => {
     $("wifi-msg").textContent = "Scanning Wi-Fi networks...";
     try {
@@ -292,7 +375,8 @@
       networks.forEach((n) => {
         const opt = document.createElement("option");
         opt.value = n.ssid;
-        opt.textContent = `${n.ssid} (${n.signal}% - ${n.security})`;
+        const suffix = currentWifi.connected && currentWifi.ssid === n.ssid ? " — Connected" : "";
+        opt.textContent = `${n.ssid} (${n.signal}% - ${n.security})${suffix}`;
         sel.appendChild(opt);
       });
       $("wifi-msg").textContent = `Found ${networks.length} network(s).`;
@@ -476,17 +560,8 @@
     }
   });
 
-  $("btn-forget-wifi").addEventListener("click", async () => {
-    if (!confirm("Forget saved Wi-Fi and start the WhatsAppPhone-Setup hotspot? You will disconnect from this page and need to join WhatsAppPhone-Setup Wi-Fi.")) {
-      return;
-    }
-    $("adv-conn-msg").textContent = "Forgetting saved Wi-Fi and starting setup hotspot...";
-    try {
-      const res = await api("/api/wifi/forget", { method: "POST" });
-      $("adv-conn-msg").textContent = res.message;
-    } catch (err) {
-      $("adv-conn-msg").textContent = err.message;
-    }
+  $("btn-forget-wifi").addEventListener("click", () => {
+    forgetWifiNetwork($("adv-conn-msg"), $("btn-forget-wifi"));
   });
 
   $("btn-load-selectors").addEventListener("click", loadSelectorsEditor);

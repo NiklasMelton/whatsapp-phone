@@ -136,6 +136,8 @@ class AppServices:
                 "smart_us_uk_ie_dialing": cfg.ata.smart_us_uk_ie_dialing,
                 "ata_config_in_sync": not self.ata_needs_reprovision(),
                 "options_interval_sec": cfg.ata.options_interval_sec,
+                "ap_ssid": cfg.wifi.ap_ssid,
+                "ap_ip": cfg.wifi.ap_ip,
             },
             "updater": updater_state,
             "blocklist": self.read_blocklist(),
@@ -636,13 +638,27 @@ def create_app(services: AppServices) -> Any:
                 status_code=409,
                 content={"ok": False, "message": "Cannot forget Wi-Fi while a call is active."},
             )
+        prev = services.wifi.cached_status()
+        forgotten_ssid = prev.ssid if prev.connected and prev.ssid else None
         st = await services.wifi.forget_wifi_and_start_ap()
+        if not st.ap_mode:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "wifi": asdict(st),
+                    "message": st.last_message
+                    or "Could not forget Wi-Fi and start setup hotspot.",
+                },
+            )
+        label = f"Wi-Fi '{forgotten_ssid}'" if forgotten_ssid else "Saved Wi-Fi"
         return JSONResponse(
             content={
                 "ok": True,
+                "forgotten_ssid": forgotten_ssid,
                 "wifi": asdict(st),
                 "message": (
-                    f"Saved Wi-Fi forgotten. Reconnect your phone to '{st.ssid}' "
+                    f"{label} forgotten. Reconnect your phone to '{st.ssid}' "
                     f"and open http://{st.ip_address or '192.168.4.1'}."
                 ),
             }

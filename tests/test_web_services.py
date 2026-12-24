@@ -90,6 +90,29 @@ def test_health_status_and_sanitized_diagnostics_zip(tmp_path: Path) -> None:
     assert (tmp_path / "update_request.json").is_file()
 
 
+def test_wifi_status_payload_and_ui_template_controls(tmp_path: Path) -> None:
+    services = _make_services(tmp_path)
+    status = services.build_status_payload()
+    assert status["wifi"]["connected"] is True
+    assert status["wifi"]["ap_mode"] is False
+    assert status["wifi"]["ssid"] == "EirFiber_5G"
+    assert status["wifi"]["ip_address"] == "192.168.1.42"
+    assert status["settings"]["ap_ssid"] == "WhatsAppPhone-Setup"
+    assert status["settings"]["ap_ip"] == "192.168.4.1"
+
+    web_dir = Path(__file__).resolve().parents[1] / "src" / "whatsapp_phone" / "web"
+    html = (web_dir / "templates" / "index.html").read_text(encoding="utf-8")
+    js = (web_dir / "static" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="wifi-current-box"' in html
+    assert 'id="wifi-current-ssid"' in html
+    assert 'id="btn-wifi-forget"' in html
+    assert "Forget Network" in html
+    assert "btn-wifi-forget" in js
+    assert "/api/wifi/forget" in js
+    assert "renderWifiStatus" in js
+
+
 def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     try:
         from fastapi.testclient import TestClient  # type: ignore[import-not-found]
@@ -100,7 +123,10 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     app = create_app(services)
     client = TestClient(app)
 
-    assert client.get("/").status_code == 200
+    index_connected = client.get("/")
+    assert index_connected.status_code == 200
+    assert "EirFiber_5G" in index_connected.text
+    assert 'id="btn-wifi-forget"' in index_connected.text
     assert client.get("/api/health").json()["ok"] is True
     assert client.get("/hotspot-detect.html", follow_redirects=False).status_code == 302
 
@@ -164,5 +190,13 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     # Forget Wi-Fi -> transitions cleanly to WhatsAppPhone-Setup AP
     forget_wifi = client.post("/api/wifi/forget")
     assert forget_wifi.status_code == 200
+    assert forget_wifi.json()["ok"] is True
+    assert forget_wifi.json()["forgotten_ssid"] == "EirFiber_5G"
     assert forget_wifi.json()["wifi"]["ap_mode"] is True
+    assert forget_wifi.json()["wifi"]["connected"] is False
     assert forget_wifi.json()["wifi"]["ssid"] == "WhatsAppPhone-Setup"
+
+    index_ap = client.get("/")
+    assert index_ap.status_code == 200
+    assert "Setup Hotspot Active" in index_ap.text
+    assert 'id="btn-wifi-forget" class="btn danger hidden"' in index_ap.text

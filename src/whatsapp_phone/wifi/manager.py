@@ -104,7 +104,7 @@ class NetworkManagerWiFi:
 
         if rc == 0:
             for line in out.splitlines():
-                parts = line.split(":")
+                parts = _split_nmcli_terse(line)
                 if len(parts) < 4:
                     continue
                 dev, dev_type, state, conn = parts[0], parts[1], parts[2], parts[3]
@@ -116,7 +116,7 @@ class NetworkManagerWiFi:
                         ssid = self.wifi_config.ap_ssid
                     else:
                         connected = True
-                        ssid = conn or None
+                        ssid = await self._resolve_connection_ssid(conn) or conn or None
                 break
 
         ip_addr = await self._get_ipv4()
@@ -128,6 +128,19 @@ class NetworkManagerWiFi:
             last_message=self._status.last_message,
         )
         return self._status
+
+    async def _resolve_connection_ssid(self, conn_name: str) -> str | None:
+        """Resolve the actual Wi-Fi SSID for an active NetworkManager connection profile."""
+        if not conn_name:
+            return None
+        rc, out, _ = await _run_cmd(
+            "nmcli", "-g", "802-11-wireless.ssid", "con", "show", "id", conn_name
+        )
+        if rc == 0:
+            resolved = out.strip()
+            if resolved:
+                return resolved
+        return None
 
     async def scan_networks(self) -> list[WiFiNetwork]:
         if not shutil.which("nmcli"):
@@ -148,8 +161,8 @@ class NetworkManagerWiFi:
 
         best_by_ssid: dict[str, WiFiNetwork] = {}
         for line in out.splitlines():
-            parts = line.rsplit(":", 2)
-            if len(parts) != 3:
+            parts = _split_nmcli_terse(line)
+            if len(parts) < 3:
                 continue
             ssid, sig_str, sec = parts[0].strip(), parts[1].strip(), parts[2].strip()
             if not ssid or ssid == self.wifi_config.ap_ssid:
@@ -186,23 +199,42 @@ class NetworkManagerWiFi:
 
     async def forget_wifi_and_start_ap(self) -> WiFiStatus:
         if os.geteuid() != 0:
-            await self._delegate_to_watchdog({"action": "forget_wifi"}, timeout_sec=25.0)
-            return await self.refresh_status()
+            reply = await self._delegate_to_watchdog({"action": "forget_wifi"}, timeout_sec=25.0)
+            st = await self.refresh_status()
+            if not reply.get("success", False):
+                self._status = WiFiStatus(
+                    connected=st.connected,
+                    ap_mode=st.ap_mode,
+                    ssid=st.ssid,
+                    ip_address=st.ip_address,
+                    last_message=str(reply.get("message", "Failed to forget Wi-Fi.")),
+                )
+                return self._status
+            return st
         return await self.forget_wifi_and_start_ap_privileged()
 
     async def forget_wifi_and_start_ap_privileged(self) -> WiFiStatus:
         """Root-only: delete all saved Wi-Fi client profiles and start setup AP."""
         logger.warning("Forgetting saved Wi-Fi connection(s) and starting setup AP")
-        rc, out, _ = await _run_cmd("nmcli", "-t", "-f", "NAME,TYPE", "con", "show")
+        deleted_any = False
+        rc, out, _ = await _run_cmd("nmcli", "-t", "-f", "UUID,NAME,TYPE", "con", "show")
         if rc == 0:
             for line in out.splitlines():
-                parts = line.rsplit(":", 1)
-                if len(parts) != 2:
+                parts = _split_nmcli_terse(line)
+                if len(parts) < 3:
                     continue
-                name, conn_type = parts[0].strip(), parts[1].strip()
-                if conn_type == "802-11-wireless" and name and name != self.AP_CONNECTION_NAME:
-                    logger.info("Deleting saved Wi-Fi profile %r", name)
-                    await _run_cmd("nmcli", "con", "delete", name)
+                uuid, name, conn_type = parts[0].strip(), parts[1].strip(), parts[2].strip()
+                if conn_type == "802-11-wireless" and name != self.AP_CONNECTION_NAME:
+                    if uuid:
+                        logger.info("Deleting saved Wi-Fi profile %r (%s)", name, uuid)
+                        await _run_cmd("nmcli", "con", "delete", "uuid", uuid)
+                        deleted_any = True
+                    elif name:
+                        logger.info("Deleting saved Wi-Fi profile %r", name)
+                        await _run_cmd("nmcli", "con", "delete", name)
+                        deleted_any = True
+        if deleted_any:
+            await asyncio.sleep(0.5)
         return await self.start_ap_mode_privileged()
 
     async def start_ap_mode_privileged(self) -> WiFiStatus:
@@ -432,6 +464,28 @@ async def _run_cmd(*args: str, timeout_sec: float = 15.0) -> tuple[int, str, str
         stdout.decode("utf-8", errors="ignore"),
         stderr.decode("utf-8", errors="ignore"),
     )
+
+
+def _split_nmcli_terse(line: str) -> list[str]:
+    """Split an `nmcli -t` line on unescaped ':' and unescape '\\:' / '\\\\'."""
+    fields: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in line:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == ":":
+            fields.append("".join(buf))
+            buf = []
+        else:
+            buf.append(ch)
+    if escaped:
+        buf.append("\\")
+    fields.append("".join(buf))
+    return fields
 
 
 def wifi_connect_result_to_dict(result: WiFiConnectResult) -> dict[str, Any]:
