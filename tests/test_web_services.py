@@ -125,10 +125,13 @@ def test_wifi_status_payload_and_ui_template_controls(tmp_path: Path) -> None:
 
 def test_hotspot_mode_renders_wifi_only_ui(tmp_path: Path) -> None:
     import asyncio
+
     from jinja2 import Environment, FileSystemLoader
 
     services = _make_services(tmp_path)
-    templates_dir = Path(__file__).resolve().parents[1] / "src" / "whatsapp_phone" / "web" / "templates"
+    templates_dir = (
+        Path(__file__).resolve().parents[1] / "src" / "whatsapp_phone" / "web" / "templates"
+    )
     env = Environment(loader=FileSystemLoader(str(templates_dir)))
     template = env.get_template("index.html")
 
@@ -210,8 +213,14 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert ata_st.json()["provisioning"]["server_ip"] == "10.77.0.1"
     assert ata_st.json()["provisioning"]["config_in_sync"] is True
 
-    # Changing config marks ATA pending sync; /api/ata/resync & /api/ata/usb-power-cycle work
-    client.post("/api/settings/country-code", json={"default_country_code": "+1"})
+    # With smart US/UK/IE dialing enabled, country-code change keeps the unified HT801 dial plan;
+    # changing an ATA provisioning setting marks ATA pending sync.
+    cc_resp = client.post("/api/settings/country-code", json={"default_country_code": "+1"})
+    assert cc_resp.status_code == 200
+    assert services.ata_needs_reprovision() is False
+
+    adv_resp = client.post("/api/advanced/config", json={"no_key_timeout_sec": 5})
+    assert adv_resp.status_code == 200
     assert services.ata_needs_reprovision() is True
     resync = client.post("/api/ata/resync")
     assert resync.status_code == 200
@@ -289,4 +298,7 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert ext_root.headers["location"] == "http://192.168.4.1/"
 
     assert client.get("/api/does-not-exist", follow_redirects=False).status_code == 404
-    assert client.get("/favicon.ico", headers={"host": "192.168.4.1"}, follow_redirects=False).status_code == 404
+    favicon = client.get(
+        "/favicon.ico", headers={"host": "192.168.4.1"}, follow_redirects=False
+    )
+    assert favicon.status_code == 404

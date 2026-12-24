@@ -163,9 +163,10 @@ def normalize_phone_number(
         and digits[2] in "35679"
     ):
         candidate = "353" + digits[1:]
-    elif smart_us_uk_ie and len(digits) == 11 and digits[:2] in {"01", "02", "03", "07"}:
-        candidate = "44" + digits[1:]
-    elif smart_us_uk_ie and len(digits) == 10 and digits.startswith("01"):
+    elif smart_us_uk_ie and (
+        (len(digits) == 11 and digits[:2] in {"01", "02", "03", "07"})
+        or (len(digits) == 10 and digits.startswith("01"))
+    ):
         candidate = "44" + digits[1:]
     elif smart_us_uk_ie and digits.startswith("0") and 8 <= len(digits) <= 10:
         candidate = "353" + digits.lstrip("0")

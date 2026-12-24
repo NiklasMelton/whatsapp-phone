@@ -809,10 +809,13 @@ class GrandstreamSIPGateway:
         await self._emit(DialCommandEvent(digits=dialed_digits))
 
     def _handle_ack(self, req: SipRequest) -> None:
-        if self._dialog is not None and self._dialog.call_id == req.call_id:
-            if self._dialog.retransmit_task is not None:
-                self._dialog.retransmit_task.cancel()
-                self._dialog.retransmit_task = None
+        if (
+            self._dialog is not None
+            and self._dialog.call_id == req.call_id
+            and self._dialog.retransmit_task is not None
+        ):
+            self._dialog.retransmit_task.cancel()
+            self._dialog.retransmit_task = None
 
     async def _handle_cancel(self, req: SipRequest, addr: tuple[str, int]) -> None:
         self._send_simple_response(req, addr, 200, "OK")
