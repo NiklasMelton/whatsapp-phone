@@ -202,3 +202,60 @@ def test_sync_pipewire_and_ata_dhcp_configs(tmp_path: Path) -> None:
     assert sync_ata_dhcp_config(repo_root, dhcp_dest=dhcp_dest) is True
     assert "dhcp-option=66" in dhcp_dest.read_text(encoding="utf-8")
     assert sync_ata_dhcp_config(repo_root, dhcp_dest=dhcp_dest) is False
+
+
+def test_generate_prompts_is_incremental_and_supports_force(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import importlib.util
+    import json
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "generate_prompts.py"
+    spec = importlib.util.spec_from_file_location("generate_prompts", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls: list[Path] = []
+
+    def _fake_synth(text: str, out_path: Path) -> None:
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(f"RIFF:{text}".encode())
+        calls.append(out_path)
+
+    monkeypatch.setattr(mod, "synthesize_wav", _fake_synth)
+
+    total = len(mod.PROMPTS) + len(mod.DIGITS)
+
+    # First run generates all WAV prompts
+    gen1, skip1 = mod.generate_all_prompts(tmp_path)
+    assert (gen1, skip1) == (total, 0)
+    assert (tmp_path / mod.MANIFEST_FILENAME).is_file()
+
+    # Second run skips everything
+    calls.clear()
+    gen2, skip2 = mod.generate_all_prompts(tmp_path)
+    assert (gen2, skip2) == (0, total)
+    assert calls == []
+
+    # Deleting a single WAV regenerates only that file
+    (tmp_path / "ready.wav").unlink()
+    gen3, skip3 = mod.generate_all_prompts(tmp_path)
+    assert (gen3, skip3) == (1, total - 1)
+    assert calls == [tmp_path / "ready.wav"]
+
+    # Changing a prompt entry in the manifest regenerates only that clip
+    calls.clear()
+    manifest_path = tmp_path / mod.MANIFEST_FILENAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["digits/0.wav"] = "old text"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    gen4, skip4 = mod.generate_all_prompts(tmp_path)
+    assert (gen4, skip4) == (1, total - 1)
+    assert calls == [tmp_path / "digits" / "0.wav"]
+
+    # Force regenerates everything
+    calls.clear()
+    gen5, skip5 = mod.generate_all_prompts(tmp_path, force=True)
+    assert (gen5, skip5) == (total, 0)
+    assert len(calls) == total

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import os
@@ -31,6 +32,7 @@ from whatsapp_phone.updater.release_client import (
 logger = logging.getLogger("whatsapp_phone.updater")
 
 DEFAULT_INSTALL_ROOT = Path("/opt/whatsapp-phone")
+DEFAULT_PIP_CACHE_DIR = Path("/var/cache/whatsapp-phone/pip")
 
 HealthChecker = Callable[[], Awaitable[dict[str, Any] | None]]
 ServiceRestarter = Callable[[], Awaitable[bool]]
@@ -379,19 +381,45 @@ async def _default_infra_applier(release_dir: Path, allow_apt: bool) -> InfraApp
     return await apply_infra_manifest(release_dir, allow_apt_upgrades=allow_apt)
 
 
+def _pip_env(cache_dir: Path | None = None) -> dict[str, str]:
+    """Build environment for pip with a persistent wheel/HTTP cache."""
+    env = {**os.environ, "PIP_DISABLE_PIP_VERSION_CHECK": "1"}
+    target = cache_dir or Path(os.environ.get("PIP_CACHE_DIR", str(DEFAULT_PIP_CACHE_DIR)))
+    with contextlib.suppress(OSError):
+        # Non-root or read-only /var/cache: fall back to pip's default user cache
+        target.mkdir(parents=True, exist_ok=True)
+        env["PIP_CACHE_DIR"] = str(target)
+    return env
+
+
+def _pip_needs_upgrade(venv_python: Path, min_major: int = 22) -> bool:
+    """Return True if pip in `venv_python` is missing or older than `min_major`."""
+    try:
+        out = subprocess.check_output(
+            [str(venv_python), "-c", "import pip; print(pip.__version__)"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).strip()
+        major = int(out.split(".", 1)[0])
+        return major < min_major
+    except Exception:
+        return True
+
+
 async def _default_release_preparer(release_dir: Path) -> bool:
     """Create isolated venv inside immutable release dir and build wp-rtp-bridge if needed."""
     venv_dir = release_dir / ".venv"
     python_bin = shutil.which("python3") or "/usr/bin/python3"
 
     def _prepare() -> bool:
-        subprocess.run([python_bin, "-m", "venv", str(venv_dir)], check=True)
+        if not (venv_dir / "bin" / "python").is_file():
+            subprocess.run([python_bin, "-m", "venv", str(venv_dir)], check=True)
+        venv_python = venv_dir / "bin" / "python"
         pip = str(venv_dir / "bin" / "pip")
-        subprocess.run([pip, "install", "--no-cache-dir", "--upgrade", "pip"], check=True)
-        subprocess.run(
-            [pip, "install", "--no-cache-dir", str(release_dir)],
-            check=True,
-        )
+        env = _pip_env()
+        if _pip_needs_upgrade(venv_python):
+            subprocess.run([pip, "install", "--upgrade", "pip"], env=env, check=True)
+        subprocess.run([pip, "install", str(release_dir)], env=env, check=True)
         rtp_dir = release_dir / "native" / "rtp_bridge"
         rtp_bin = rtp_dir / "wp-rtp-bridge"
         if rtp_dir.is_dir() and not rtp_bin.is_file():

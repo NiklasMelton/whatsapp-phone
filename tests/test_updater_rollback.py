@@ -12,6 +12,8 @@ import pytest
 
 from whatsapp_phone.updater.atomic_updater import (
     AtomicUpdater,
+    _pip_env,
+    _pip_needs_upgrade,
     atomic_symlink_swap,
     safe_extract_tarball,
 )
@@ -267,3 +269,18 @@ def test_safe_extract_blocks_path_traversal(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="Unsafe path"):
         safe_extract_tarball(evil_tar, tmp_path / "extract")
+
+
+def test_pip_cache_env_and_version_check(tmp_path: Path) -> None:
+    import sys
+
+    cache_dir = tmp_path / "pip-cache"
+    env = _pip_env(cache_dir)
+    assert cache_dir.is_dir()
+    assert env["PIP_CACHE_DIR"] == str(cache_dir)
+    assert env["PIP_DISABLE_PIP_VERSION_CHECK"] == "1"
+
+    # Current Python environment's pip should satisfy min_major=1 and fail an absurdly high major
+    py_exe = Path(sys.executable)
+    assert _pip_needs_upgrade(py_exe, min_major=1) is False
+    assert _pip_needs_upgrade(py_exe, min_major=999) is True
