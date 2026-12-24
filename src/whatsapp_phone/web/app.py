@@ -64,6 +64,52 @@ _WEB_DIR = Path(__file__).resolve().parent
 _TEMPLATES_DIR = _WEB_DIR / "templates"
 _STATIC_DIR = _WEB_DIR / "static"
 
+_CAPTIVE_NO_CACHE_HEADERS = {
+    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+    "Pragma": "no-cache",
+    "Expires": "0",
+}
+_LOCAL_ASSET_PROBE_PATHS = frozenset(
+    {
+        "favicon.ico",
+        "apple-touch-icon.png",
+        "apple-touch-icon-precomposed.png",
+        "robots.txt",
+    }
+)
+
+
+def _captive_portal_target(services: AppServices) -> str:
+    wifi = services.wifi.cached_status()
+    ap_ip = services.orchestrator.config.wifi.ap_ip
+    if wifi.ap_mode:
+        host = wifi.ip_address or ap_ip
+    elif not wifi.connected:
+        host = ap_ip
+    else:
+        host = wifi.ip_address or ap_ip
+    return f"http://{host}/"
+
+
+def _is_local_portal_host(raw_host: str, services: AppServices) -> bool:
+    host = raw_host.strip().lower().split(":", 1)[0]
+    if not host:
+        return True
+    cfg = services.orchestrator.config
+    wifi = services.wifi.cached_status()
+    local_hosts = {
+        "localhost",
+        "127.0.0.1",
+        "testserver",
+        cfg.wifi.ap_ip.lower(),
+        cfg.ata.server_ip.lower(),
+        cfg.wifi.hostname.lower(),
+        f"{cfg.wifi.hostname.lower()}.local",
+    }
+    if wifi.ip_address:
+        local_hosts.add(wifi.ip_address.lower())
+    return host in local_hosts
+
 
 @dataclass(slots=True)
 class AppServices:
@@ -394,17 +440,25 @@ def create_app(services: AppServices) -> Any:
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
     templates = Jinja2Templates(directory=str(_TEMPLATES_DIR))
 
-    # --- Captive Portal Auto-Popup Endpoints (iOS, Android, Windows) ---
-    @app.get("/hotspot-detect.html")
-    @app.get("/generate_204")
-    @app.get("/gen_204")
-    @app.get("/connecttest.txt")
-    @app.get("/ncsi.txt")
-    @app.get("/redirect")
+    # --- Captive Portal Auto-Popup Endpoints (iOS, Android, Windows, Firefox/Linux) ---
+    @app.api_route("/hotspot-detect.html", methods=["GET", "HEAD"])
+    @app.api_route("/library/test/success.html", methods=["GET", "HEAD"])
+    @app.api_route("/generate_204", methods=["GET", "HEAD"])
+    @app.api_route("/gen_204", methods=["GET", "HEAD"])
+    @app.api_route("/connecttest.txt", methods=["GET", "HEAD"])
+    @app.api_route("/ncsi.txt", methods=["GET", "HEAD"])
+    @app.api_route("/redirect", methods=["GET", "HEAD"])
+    @app.api_route("/canonical.html", methods=["GET", "HEAD"])
+    @app.api_route("/success.txt", methods=["GET", "HEAD"])
+    @app.api_route("/mobile/status.php", methods=["GET", "HEAD"])
+    @app.api_route("/check_network_status.txt", methods=["GET", "HEAD"])
     async def captive_portal_redirect() -> Response:
-        wifi = services.wifi.cached_status()
-        target = f"http://{wifi.ip_address or '192.168.4.1'}/"
-        return RedirectResponse(url=target, status_code=302)
+        await services.wifi.refresh_status()
+        return RedirectResponse(
+            url=_captive_portal_target(services),
+            status_code=302,
+            headers=_CAPTIVE_NO_CACHE_HEADERS,
+        )
 
     # --- Grandstream HT801 v2 HTTP Auto-Provisioning (DHCP Option 66 / 160) ---
     @app.get("/provision/cfg.xml")
@@ -433,7 +487,17 @@ def create_app(services: AppServices) -> Any:
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
-        await services.wifi.refresh_status()
+        wifi = await services.wifi.refresh_status()
+        host_header = str(request.headers.get("host", ""))
+        if (wifi.ap_mode or not wifi.connected) and not _is_local_portal_host(
+            host_header, services
+        ):
+            return RedirectResponse(
+                url=_captive_portal_target(services),
+                status_code=302,
+                headers=_CAPTIVE_NO_CACHE_HEADERS,
+            )
+        headers = _CAPTIVE_NO_CACHE_HEADERS if (wifi.ap_mode or not wifi.connected) else None
         return templates.TemplateResponse(
             request=request,
             name="index.html",
@@ -441,6 +505,7 @@ def create_app(services: AppServices) -> Any:
                 "status": services.build_status_payload(),
                 "speed_dial": [asdict(e) for e in services.speed_dial.list_entries()],
             },
+            headers=headers,
         )
 
     @app.get("/api/health")
@@ -835,5 +900,28 @@ def create_app(services: AppServices) -> Any:
                 "message": "Rebooting Raspberry Pi (back online in ~30 seconds)...",
             }
         )
+
+    # Catch-all for randomized iOS/OS captive portal probe paths (e.g. captive.apple.com/<token>)
+    @app.api_route("/{full_path:path}", methods=["GET", "HEAD"])
+    async def captive_portal_catchall(full_path: str, request: Request) -> Response:
+        if full_path.startswith(("api/", "static/", "provision/")) or full_path in {
+            "api",
+            "static",
+            "provision",
+        }:
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        wifi = await services.wifi.refresh_status()
+        host_header = str(request.headers.get("host", ""))
+        if _is_local_portal_host(host_header, services) and full_path in _LOCAL_ASSET_PROBE_PATHS:
+            raise HTTPException(status_code=404, detail="Not Found")
+
+        if wifi.ap_mode or not wifi.connected:
+            return RedirectResponse(
+                url=_captive_portal_target(services),
+                status_code=302,
+                headers=_CAPTIVE_NO_CACHE_HEADERS,
+            )
+        raise HTTPException(status_code=404, detail="Not Found")
 
     return app

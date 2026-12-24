@@ -12,7 +12,12 @@ from whatsapp_phone.audio import MockPromptPlayer
 from whatsapp_phone.config import ConfigStore
 from whatsapp_phone.speed_dial import SpeedDialStore
 from whatsapp_phone.state_machine import CallOrchestrator, NetworkSnapshot
-from whatsapp_phone.web.app import AppServices, create_app
+from whatsapp_phone.web.app import (
+    AppServices,
+    _captive_portal_target,
+    _is_local_portal_host,
+    create_app,
+)
 from whatsapp_phone.whatsapp.mock_whatsapp import MockWhatsAppController
 from whatsapp_phone.wifi.mock_wifi import MockWiFiManager
 
@@ -146,6 +151,31 @@ def test_hotspot_mode_renders_wifi_only_ui(tmp_path: Path) -> None:
     assert "http://whatsapp-phone.local" in ap_html
 
 
+def test_captive_portal_helpers_and_dnsmasq_ap_config(tmp_path: Path) -> None:
+    import asyncio
+
+    services = _make_services(tmp_path)
+    assert _captive_portal_target(services) == "http://192.168.1.42/"
+    assert _is_local_portal_host("192.168.4.1", services) is True
+    assert _is_local_portal_host("192.168.4.1:80", services) is True
+    assert _is_local_portal_host("whatsapp-phone.local", services) is True
+    assert _is_local_portal_host("captive.apple.com", services) is False
+    assert _is_local_portal_host("www.apple.com", services) is False
+
+    asyncio.run(services.wifi.start_ap_mode())
+    assert _captive_portal_target(services) == "http://192.168.4.1/"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    ap_conf = (repo_root / "install" / "config" / "dnsmasq" / "whatsapp-phone-ap.conf").read_text(
+        encoding="utf-8"
+    )
+    assert "dhcp-authoritative" in ap_conf
+    assert "address=/mask.icloud.com/" in ap_conf
+    assert "address=/mask-h2.icloud.com/" in ap_conf
+    assert "address=/use-application-dns.net/" in ap_conf
+    assert "address=/#/192.168.4.1" in ap_conf
+
+
 def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     try:
         from fastapi.testclient import TestClient  # type: ignore[import-not-found]
@@ -235,3 +265,28 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     assert '<main class="container wifi-setup-only" id="app-container">' in index_ap.text
     assert "Setup Hotspot Active" in index_ap.text
     assert 'id="btn-wifi-forget" class="btn danger hidden"' in index_ap.text
+    assert "no-store" in index_ap.headers.get("cache-control", "")
+
+    # Apple iOS captive portal probes (known, randomized paths, HEAD, and external Host on /)
+    for probe_path in (
+        "/hotspot-detect.html",
+        "/library/test/success.html",
+        "/random-ios-cna-token-9f8a7b",
+    ):
+        resp = client.get(probe_path, headers={"host": "captive.apple.com"}, follow_redirects=False)
+        assert resp.status_code == 302
+        assert resp.headers["location"] == "http://192.168.4.1/"
+        assert "no-store" in resp.headers.get("cache-control", "")
+
+    head_probe = client.head(
+        "/hotspot-detect.html", headers={"host": "captive.apple.com"}, follow_redirects=False
+    )
+    assert head_probe.status_code == 302
+    assert head_probe.headers["location"] == "http://192.168.4.1/"
+
+    ext_root = client.get("/", headers={"host": "captive.apple.com"}, follow_redirects=False)
+    assert ext_root.status_code == 302
+    assert ext_root.headers["location"] == "http://192.168.4.1/"
+
+    assert client.get("/api/does-not-exist", follow_redirects=False).status_code == 404
+    assert client.get("/favicon.ico", headers={"host": "192.168.4.1"}, follow_redirects=False).status_code == 404

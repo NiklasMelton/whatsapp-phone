@@ -21,6 +21,7 @@ from typing import Any
 logger = logging.getLogger("whatsapp_phone.updater.infra")
 
 DEFAULT_CHROMIUM_ENV_PATH = Path("/etc/whatsapp-phone/chromium-extra-flags.env")
+DEFAULT_AP_DHCP_CONF_PATH = Path("/etc/whatsapp-phone/dnsmasq-ap.conf")
 DEFAULT_ATA_DHCP_CONF_PATH = Path("/etc/whatsapp-phone/dnsmasq-ata.conf")
 DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path(
     "/etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf"
@@ -101,6 +102,14 @@ def _sync_file_if_changed(src: Path, dest: Path) -> bool:
     return True
 
 
+def sync_ap_dhcp_config(
+    release_dir: Path, dhcp_dest: Path = DEFAULT_AP_DHCP_CONF_PATH
+) -> bool:
+    """Sync setup hotspot captive-portal dnsmasq config from release if changed."""
+    src = release_dir / "install" / "config" / "dnsmasq" / "whatsapp-phone-ap.conf"
+    return _sync_file_if_changed(src, dhcp_dest)
+
+
 def sync_ata_dhcp_config(
     release_dir: Path, dhcp_dest: Path = DEFAULT_ATA_DHCP_CONF_PATH
 ) -> bool:
@@ -130,6 +139,7 @@ async def apply_infra_manifest(
     *,
     allow_apt_upgrades: bool = True,
     chromium_env_path: Path = DEFAULT_CHROMIUM_ENV_PATH,
+    ap_dhcp_conf_path: Path = DEFAULT_AP_DHCP_CONF_PATH,
     ata_dhcp_conf_path: Path = DEFAULT_ATA_DHCP_CONF_PATH,
     pipewire_audio_conf_path: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
     pipewire_pulse_conf_path: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
@@ -152,6 +162,11 @@ async def apply_infra_manifest(
 
     audio_restart_needed = False
     if os.geteuid() == 0:
+        try:
+            sync_ap_dhcp_config(release_dir, ap_dhcp_conf_path)
+        except OSError as exc:
+            logger.warning("Could not sync AP DHCP config %s: %s", ap_dhcp_conf_path, exc)
+
         try:
             if sync_ata_dhcp_config(release_dir, ata_dhcp_conf_path) and shutil.which("systemctl"):
                 proc = await asyncio.create_subprocess_exec(

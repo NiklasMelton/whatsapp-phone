@@ -18,6 +18,7 @@ from whatsapp_phone.updater.infra_manager import (
     InfraApplyResult,
     InfraManifest,
     apply_infra_manifest,
+    sync_ap_dhcp_config,
     sync_ata_dhcp_config,
     sync_pipewire_configs,
     write_chromium_flags_env,
@@ -259,3 +260,14 @@ def test_generate_prompts_is_incremental_and_supports_force(
     gen5, skip5 = mod.generate_all_prompts(tmp_path, force=True)
     assert (gen5, skip5) == (total, 0)
     assert len(calls) == total
+
+
+def test_sync_ap_dhcp_config_copies_when_changed(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[1]
+    dest = tmp_path / "dnsmasq-ap.conf"
+    assert sync_ap_dhcp_config(repo_root, dest) is True
+    assert dest.is_file()
+    content = dest.read_text(encoding="utf-8")
+    assert "dhcp-authoritative" in content
+    assert "address=/mask.icloud.com/" in content
+    assert sync_ap_dhcp_config(repo_root, dest) is False
