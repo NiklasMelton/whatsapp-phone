@@ -75,6 +75,13 @@ def test_selectors_json_loads_and_formats_send_url() -> None:
     assert bundle.chat_and_dial["voice_call_button"]
     assert bundle.linking_phone_number["pairing_code_container"]
     assert bundle.call_controls["incoming_call_banner"]
+    assert "[data-testid='voip-container-incoming-video-call']" in (
+        bundle.call_controls["incoming_call_banner"]
+    )
+    assert bundle.call_controls["camera_off_button"]
+    assert "[data-testid='voip-container-video-call']" in (
+        bundle.call_controls["active_call_markers"]
+    )
 
 
 def test_version_file_readable() -> None:

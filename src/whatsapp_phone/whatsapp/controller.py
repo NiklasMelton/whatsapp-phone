@@ -33,13 +33,19 @@ logger = logging.getLogger(__name__)
 
 _OBSERVER_JS = r"""
 (selectors) => {
-  if (window.__wpObserverInstalled) {
+  window.__wpSelectors = selectors;
+  if (window.__wpObserverVersion === 2) {
     return;
   }
+  if (window.__wpObserver && typeof window.__wpObserver.disconnect === 'function') {
+    window.__wpObserver.disconnect();
+  }
+  window.__wpObserverVersion = 2;
   window.__wpObserverInstalled = true;
 
   let lastIncomingKey = null;
   let lastCallActive = false;
+  let endedTimer = null;
 
   const queryFirst = (list) => {
     for (const sel of list || []) {
@@ -53,10 +59,19 @@ _OBSERVER_JS = r"""
     return null;
   };
 
+  const cancelEndedTimer = () => {
+    if (endedTimer !== null) {
+      clearTimeout(endedTimer);
+      endedTimer = null;
+    }
+  };
+
   const inspect = () => {
-    const incoming = queryFirst(selectors.incoming_call_banner);
+    const cur = window.__wpSelectors || {};
+    const incoming = queryFirst(cur.incoming_call_banner);
     if (incoming) {
-      const nameEl = queryFirst(selectors.incoming_caller_name);
+      cancelEndedTimer();
+      const nameEl = queryFirst(cur.incoming_caller_name);
       const rawName = nameEl && nameEl.textContent ? nameEl.textContent.trim() : '';
       const caller = rawName || 'WhatsApp Caller';
       if (lastIncomingKey !== caller) {
@@ -68,33 +83,50 @@ _OBSERVER_JS = r"""
       return;
     }
 
-    if (lastIncomingKey !== null) {
-      lastIncomingKey = null;
-      const nowActive = Boolean(queryFirst(selectors.active_call_markers));
-      if (!nowActive && typeof window.__wpCallEvent === 'function') {
-        window.__wpCallEvent({ type: 'ended', reason: 'missed_or_cancelled' });
+    const active = Boolean(queryFirst(cur.active_call_markers));
+    if (active) {
+      cancelEndedTimer();
+      if (lastIncomingKey !== null) {
+        lastIncomingKey = null;
+        lastCallActive = true;
         return;
       }
-      if (nowActive) {
+      if (!lastCallActive) {
         lastCallActive = true;
+        if (typeof window.__wpCallEvent === 'function') {
+          window.__wpCallEvent({ type: 'active' });
+        }
       }
+      return;
     }
 
-    const active = Boolean(queryFirst(selectors.active_call_markers));
-    if (active && !lastCallActive) {
-      lastCallActive = true;
-      if (typeof window.__wpCallEvent === 'function') {
-        window.__wpCallEvent({ type: 'active' });
-      }
-    } else if (!active && lastCallActive) {
-      lastCallActive = false;
-      if (typeof window.__wpCallEvent === 'function') {
-        window.__wpCallEvent({ type: 'ended', reason: 'call_closed' });
+    // Debounce call-ended emission so brief React remounts (e.g. incoming video
+    // call card transition or Accept -> active video call swap) do not drop the call.
+    if (lastIncomingKey !== null || lastCallActive) {
+      if (endedTimer === null) {
+        const reason = lastIncomingKey !== null ? 'missed_or_cancelled' : 'call_closed';
+        endedTimer = setTimeout(() => {
+          endedTimer = null;
+          const latest = window.__wpSelectors || {};
+          if (
+            queryFirst(latest.incoming_call_banner) ||
+            queryFirst(latest.active_call_markers)
+          ) {
+            inspect();
+            return;
+          }
+          lastIncomingKey = null;
+          lastCallActive = false;
+          if (typeof window.__wpCallEvent === 'function') {
+            window.__wpCallEvent({ type: 'ended', reason });
+          }
+        }, 900);
       }
     }
   };
 
   const observer = new MutationObserver(() => inspect());
+  window.__wpObserver = observer;
   observer.observe(document.documentElement || document.body, {
     childList: true,
     subtree: true,
@@ -481,65 +513,131 @@ class PlaywrightWhatsAppController:
         except Exception:
             return ""
 
+    def _call_guard_selectors(self) -> list[str]:
+        cc = self.selectors.call_controls
+        return [
+            *cc.get("incoming_call_banner", ()),
+            *cc.get("accept_call_button", ()),
+            *cc.get("decline_call_button", ()),
+            *cc.get("end_call_button", ()),
+            *cc.get("active_call_markers", ()),
+        ]
+
     async def _dismiss_nux_if_present(self) -> None:
         await self._dismiss_blocking_overlays()
+
+    async def _dismiss_call_blocking_dialogs(self) -> bool:
+        """Dismiss modal dialogs layered over call controls (e.g. 'Camera not found').
+
+        Never dismisses a dialog that itself contains call controls.
+        """
+        if self._page is None:
+            return False
+        call_guard_sels = self._call_guard_selectors()
+        try:
+            res: dict[str, Any] = await self._page.evaluate(
+                r"""({callGuardSels}) => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    const modalSel =
+                        "[role='dialog'][aria-modal='true'], " +
+                        "[role='alertdialog'], " +
+                        "[data-wds-dialog-overlay='true']";
+                    const dialogs = [...document.querySelectorAll(modalSel)].filter(isVis);
+                    const destructiveRe = /log\s*out|delete\s+chat|clear\s+chat/i;
+                    const primaryRe = new RegExp(
+                        "^(ok|close|got it|dismiss|not now|" +
+                        "continue(?:\\s+without\\s+(?:camera|video))?)$",
+                        "i",
+                    );
+                    const fallbackRe = /^cancel$/i;
+
+                    for (const dlg of dialogs) {
+                        const containsCallUi = callGuardSels.some(sel => {
+                            try {
+                                return isVis(dlg.querySelector(sel));
+                            } catch (_) {
+                                return false;
+                            }
+                        });
+                        if (containsCallUi) continue;
+                        const txt = (dlg.innerText || "").trim();
+                        if (destructiveRe.test(txt)) continue;
+
+                        const btns = [...dlg.querySelectorAll("button, [role='button']")];
+                        const getLabel = (b) =>
+                            (b.getAttribute("aria-label") || b.innerText || "").trim();
+                        const match =
+                            btns.find(b => isVis(b) && primaryRe.test(getLabel(b))) ||
+                            btns.find(b => isVis(b) && fallbackRe.test(getLabel(b))) ||
+                            btns.find(b =>
+                                b.getAttribute("tabindex") === "-1" &&
+                                b.getAttribute("aria-hidden") === "true"
+                            );
+                        if (match) {
+                            match.click();
+                            return {action: "clicked", text: txt.slice(0, 80)};
+                        }
+                        return {action: "escape", text: txt.slice(0, 80)};
+                    }
+                    return {action: "none", text: ""};
+                }""",
+                {"callGuardSels": call_guard_sels},
+            )
+        except Exception:
+            return False
+
+        action = str(res.get("action", "none"))
+        snippet = str(res.get("text", "")).replace("\n", " ").strip()
+        if action == "clicked":
+            logger.info("Dismissed blocking WhatsApp dialog (%s)", snippet or "modal")
+            return True
+        if action == "escape":
+            logger.info("Dismissing blocking WhatsApp dialog via Escape (%s)", snippet or "modal")
+            with contextlib.suppress(Exception):
+                await self._page.keyboard.press("Escape")
+            return True
+        return False
 
     async def _dismiss_blocking_overlays(self) -> None:
         """Fast (~3ms when clear) dismissal of non-call WhatsApp modal overlays & NUX popups."""
         if self._page is None:
             return
         nux_sels = list(self.selectors.app_state.get("nux_close_button", ()))
-        call_guard_sels = list(
-            self.selectors.call_controls.get("accept_call_button", ())
-        ) + list(self.selectors.call_controls.get("active_call_markers", ()))
         try:
-            action: str = await self._page.evaluate(
-                """({nuxSels, callGuardSels}) => {
+            nux_clicked: bool = await self._page.evaluate(
+                """(nuxSels) => {
                     const isVis = (el) => {
                         if (!el) return false;
                         const r = el.getBoundingClientRect();
                         return r.width > 0 && r.height > 0;
                     };
                     for (const sel of nuxSels) {
-                        const el = document.querySelector(sel);
-                        if (isVis(el)) {
-                            el.click();
-                            return "nux_clicked";
-                        }
+                        try {
+                            const el = document.querySelector(sel);
+                            if (isVis(el)) {
+                                el.click();
+                                return true;
+                            }
+                        } catch (_) {}
                     }
-                    const overlay = document.querySelector("[data-wds-dialog-overlay='true']");
-                    if (!isVis(overlay)) return "none";
-                    for (const sel of callGuardSels) {
-                        if (isVis(document.querySelector(sel))) return "call_active";
-                    }
-                    const btns = [...overlay.querySelectorAll("button")];
-                    const match = btns.find(b =>
-                        isVis(b) && /^(close|continue|ok|not now|cancel)$/i.test(
-                            (b.getAttribute("aria-label") || b.innerText || "").trim()
-                        )
-                    ) || btns.find(b =>
-                        b.getAttribute("tabindex") === "-1" &&
-                        b.getAttribute("aria-hidden") === "true"
-                    );
-                    if (match) {
-                        match.click();
-                        return "overlay_clicked";
-                    }
-                    return "overlay_escape";
+                    return false;
                 }""",
-                {"nuxSels": nux_sels, "callGuardSels": call_guard_sels},
+                nux_sels,
             )
         except Exception:
+            nux_clicked = False
+
+        if nux_clicked:
+            logger.info("Dismissed blocking WhatsApp overlay (nux_clicked)")
+            await asyncio.sleep(0.1)
             return
 
-        if action in {"nux_clicked", "overlay_clicked"}:
-            logger.info("Dismissed blocking WhatsApp overlay (%s)", action)
+        if await self._dismiss_call_blocking_dialogs():
             await asyncio.sleep(0.1)
-        elif action == "overlay_escape":
-            logger.info("Dismissing blocking WhatsApp overlay via Escape")
-            with contextlib.suppress(Exception):
-                await self._page.keyboard.press("Escape")
-                await asyncio.sleep(0.1)
 
     async def _try_click_already_open_chat(self, e164_phone: str) -> bool:
         if (
@@ -962,20 +1060,179 @@ class PlaywrightWhatsAppController:
         self._record_selector_warning("voice_call_button")
         return CallAttemptResult.FAILED
 
+    async def _any_visible_fast(self, selectors: tuple[str, ...]) -> bool:
+        """Instant single-pass DOM visibility check for a selector group."""
+        if not selectors:
+            return False
+        target = await self._wait_any_visible_selector(selectors, timeout_ms=0)
+        return target is not None
+
+    async def _ensure_camera_off(self) -> bool:
+        """Click the camera-off toggle if local video is currently enabled on a call."""
+        camera_off_sels = self.selectors.call_controls.get("camera_off_button", ())
+        if not camera_off_sels or self._page is None:
+            return False
+        btn = await self._wait_any_visible_selector(camera_off_sels, timeout_ms=0)
+        if btn is None:
+            return False
+        try:
+            await btn.click(timeout=600)
+            logger.info("Turned off camera for WhatsApp video call")
+            return True
+        except Exception as exc:
+            logger.debug("Camera-off click skipped (%s)", exc)
+            return False
+
+    async def _click_clean(
+        self,
+        selectors: tuple[str, ...],
+        *,
+        visible_timeout_ms: int = 300,
+        click_timeout_ms: int = 900,
+    ) -> bool:
+        """Click the first visible selector without force=True so blocked modals are detected."""
+        target = await self._wait_any_visible_selector(selectors, timeout_ms=visible_timeout_ms)
+        if target is None:
+            return False
+        try:
+            await target.click(timeout=click_timeout_ms)
+            return True
+        except Exception as exc:
+            logger.warning("Clean call control click failed (%s)", exc)
+            return False
+
     async def answer_incoming_call(self) -> bool:
-        ok = await self._click_any(self.selectors.call_controls.get("accept_call_button", ()))
-        logger.info("WhatsApp answer_incoming_call click -> %s", ok)
-        return ok
+        if self._page is None:
+            return False
+
+        accept_sels = self.selectors.call_controls.get("accept_call_button", ())
+        end_sels = self.selectors.call_controls.get("end_call_button", ())
+        active_sels = self.selectors.call_controls.get("active_call_markers", ())
+
+        deadline = asyncio.get_running_loop().time() + 4.5
+        clicked_once = False
+
+        while asyncio.get_running_loop().time() < deadline:
+            if await self._dismiss_call_blocking_dialogs():
+                await asyncio.sleep(0.08)
+
+            accept_vis = await self._any_visible_fast(accept_sels)
+            end_vis = await self._any_visible_fast(end_sels)
+            if end_vis:
+                await self._ensure_camera_off()
+                await self._dismiss_call_blocking_dialogs()
+                logger.info("WhatsApp answer_incoming_call -> True (end_call_visible)")
+                return True
+
+            if not accept_vis:
+                if clicked_once or await self._any_visible_fast(active_sels):
+                    await self._ensure_camera_off()
+                    await self._dismiss_call_blocking_dialogs()
+                    logger.info("WhatsApp answer_incoming_call -> True (accept_cleared)")
+                    return True
+                logger.info("WhatsApp answer_incoming_call -> False (no Accept button visible)")
+                return False
+
+            # Guarantee incoming video calls answer with video off
+            await self._ensure_camera_off()
+            if await self._dismiss_call_blocking_dialogs():
+                await asyncio.sleep(0.08)
+
+            if await self._click_clean(accept_sels, visible_timeout_ms=200, click_timeout_ms=900):
+                clicked_once = True
+                settle_deadline = min(deadline, asyncio.get_running_loop().time() + 1.2)
+                while asyncio.get_running_loop().time() < settle_deadline:
+                    if await self._dismiss_call_blocking_dialogs():
+                        await asyncio.sleep(0.08)
+                        break
+                    accept_gone = not await self._any_visible_fast(accept_sels)
+                    end_now = await self._any_visible_fast(end_sels)
+                    if accept_gone or end_now:
+                        await self._ensure_camera_off()
+                        await self._dismiss_call_blocking_dialogs()
+                        logger.info("WhatsApp answer_incoming_call -> True")
+                        return True
+                    await asyncio.sleep(0.05)
+            else:
+                await asyncio.sleep(0.08)
+
+        if clicked_once and (
+            not await self._any_visible_fast(accept_sels)
+            or await self._any_visible_fast(end_sels)
+        ):
+            await self._ensure_camera_off()
+            await self._dismiss_call_blocking_dialogs()
+            logger.info("WhatsApp answer_incoming_call -> True (post_loop)")
+            return True
+
+        logger.warning("WhatsApp answer_incoming_call -> False (could not verify answer)")
+        return False
 
     async def decline_incoming_call(self) -> bool:
-        ok = await self._click_any(self.selectors.call_controls.get("decline_call_button", ()))
-        logger.info("WhatsApp decline_incoming_call click -> %s", ok)
+        if self._page is None:
+            return False
+
+        decline_sels = self.selectors.call_controls.get("decline_call_button", ())
+        deadline = asyncio.get_running_loop().time() + 2.5
+        clicked_once = False
+
+        while asyncio.get_running_loop().time() < deadline:
+            if await self._dismiss_call_blocking_dialogs():
+                await asyncio.sleep(0.08)
+            if not await self._any_visible_fast(decline_sels):
+                logger.info("WhatsApp decline_incoming_call -> %s", clicked_once)
+                return clicked_once
+            if await self._click_clean(decline_sels, visible_timeout_ms=200, click_timeout_ms=900):
+                clicked_once = True
+                settle_deadline = min(deadline, asyncio.get_running_loop().time() + 0.6)
+                while asyncio.get_running_loop().time() < settle_deadline:
+                    if await self._dismiss_call_blocking_dialogs():
+                        await asyncio.sleep(0.08)
+                        break
+                    if not await self._any_visible_fast(decline_sels):
+                        logger.info("WhatsApp decline_incoming_call -> True")
+                        return True
+                    await asyncio.sleep(0.05)
+            else:
+                await asyncio.sleep(0.08)
+
+        ok = clicked_once and not await self._any_visible_fast(decline_sels)
+        logger.info("WhatsApp decline_incoming_call -> %s", ok)
         return ok
 
     async def end_call(self) -> bool:
-        ok = await self._click_any(self.selectors.call_controls.get("end_call_button", ()))
-        logger.info("WhatsApp end_call click -> %s", ok)
-        return ok
+        if self._page is None:
+            return False
+
+        end_sels = self.selectors.call_controls.get("end_call_button", ())
+        decline_sels = self.selectors.call_controls.get("decline_call_button", ())
+        deadline = asyncio.get_running_loop().time() + 2.5
+
+        while asyncio.get_running_loop().time() < deadline:
+            if await self._dismiss_call_blocking_dialogs():
+                await asyncio.sleep(0.08)
+
+            if await self._any_visible_fast(end_sels):
+                if await self._click_clean(end_sels, visible_timeout_ms=200, click_timeout_ms=900):
+                    logger.info("WhatsApp end_call click -> True")
+                    return True
+                await asyncio.sleep(0.08)
+                continue
+
+            if await self._any_visible_fast(decline_sels):
+                if await self._click_clean(
+                    decline_sels, visible_timeout_ms=200, click_timeout_ms=900
+                ):
+                    logger.info("WhatsApp end_call fallback decline click -> True")
+                    return True
+                await asyncio.sleep(0.08)
+                continue
+
+            logger.info("WhatsApp end_call click -> False")
+            return False
+
+        logger.info("WhatsApp end_call click -> False")
+        return False
 
     async def set_muted(self, muted: bool) -> bool:
         # Click mute toggle if button label does not match desired state
@@ -1137,22 +1394,6 @@ class PlaywrightWhatsAppController:
             except Exception:
                 continue
         return None
-
-    async def _click_any(self, selectors: tuple[str, ...]) -> bool:
-        target = await self._first_visible(selectors, timeout_ms=1500)
-        if target is None:
-            return False
-        try:
-            await target.click(timeout=3000)
-            return True
-        except Exception as exc:
-            logger.warning("Normal click failed (%s); retrying with force=True", exc)
-            try:
-                await target.click(force=True, timeout=2000)
-                return True
-            except Exception as force_exc:
-                logger.warning("Force click also failed: %s", force_exc)
-                return False
 
     def _record_selector_warning(self, name: str) -> None:
         msg = f"Selector group '{name}' did not match live WhatsApp Web DOM"

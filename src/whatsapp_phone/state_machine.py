@@ -282,16 +282,29 @@ class CallOrchestrator:
             logger.exception("Error answering incoming WhatsApp call")
             answered = False
 
+        superseded_answered = False
+        failed_answer = False
         async with self._lock:
             if my_gen != self._generation:
-                return
-            if answered:
+                superseded_answered = answered
+            elif answered:
                 self._state = CallState.IN_CALL
                 self._muted = False
                 await self.ata.notify_call_active(peer_number, incoming=True)
             else:
                 self._reset_to_idle_locked()
-                await self.ata.notify_call_ended()
+                failed_answer = True
+
+        if superseded_answered:
+            logger.info(
+                "Incoming call generation %d superseded during answer; ending call", my_gen
+            )
+            with contextlib.suppress(Exception):
+                await self.whatsapp.end_call()
+        elif failed_answer:
+            with contextlib.suppress(Exception):
+                await self.whatsapp.decline_incoming_call()
+            await self.ata.notify_call_ended()
 
     async def _on_handset_hangup(self) -> None:
         async with self._lock:

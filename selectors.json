@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-14",
+  "updated_at": "2026-12-24",
   "notes": "Externalized WhatsApp Web DOM selectors. Ship selector-only fixes via GitHub Releases without touching call logic.",
   "urls": {
     "base": "https://web.whatsapp.com/",
@@ -100,8 +100,10 @@
   "call_controls": {
     "incoming_call_banner": [
       "button[aria-label='Accept']",
+      "[data-testid='voip-container-incoming-video-call']",
       "[data-testid='incoming-call-banner']",
       "div[aria-label*='Incoming voice call']",
+      "div[aria-label*='Incoming video call']",
       "div[aria-label*='Incoming call']"
     ],
     "incoming_caller_name": [
@@ -135,8 +137,16 @@
       "button[aria-label*='Unmute']",
       "div[role='button'][aria-label*='Mute']"
     ],
+    "camera_off_button": [
+      "button[data-testid='camera-turn-off']",
+      "button[aria-label='Turn camera off']",
+      "button[aria-label*='Turn camera off']",
+      "button[aria-label*='Turn off camera']",
+      "button[aria-label*='Turn off video']"
+    ],
     "active_call_markers": [
       "[data-testid='voip-container-audio-call']",
+      "[data-testid='voip-container-video-call']",
       "button[aria-label*='End call']",
       "button[aria-label*='Leave call']",
       "div[aria-label*='Voice call']",

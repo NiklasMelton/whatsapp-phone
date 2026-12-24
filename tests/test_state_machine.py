@@ -133,6 +133,47 @@ def test_incoming_call_ring_caller_id_answer_and_decline(tmp_path: Path) -> None
     asyncio.run(_run())
 
 
+def test_failed_incoming_answer_declines_and_resets_idle(tmp_path: Path) -> None:
+    async def _run() -> None:
+        orch, ata, wa, _, _, _ = _make_harness(tmp_path)
+        wa.answer_succeeds = False
+
+        await wa.simulate_incoming_call(caller_name="Mom", caller_number="+353871112222")
+        assert orch.state == CallState.INCOMING_RINGING
+
+        await ata.simulate_answer()
+        assert orch.state == CallState.IDLE
+        assert wa.answered_count == 0
+        assert wa.declined_count == 1
+        assert ata.signal_log[-1] == "CALL_ENDED"
+
+    asyncio.run(_run())
+
+
+def test_hangup_during_in_flight_incoming_answer_prevents_ghost_call(tmp_path: Path) -> None:
+    async def _run() -> None:
+        orch, ata, wa, _, _, _ = _make_harness(tmp_path)
+
+        orig_answer = wa.answer_incoming_call
+
+        async def _slow_answer() -> bool:
+            await asyncio.sleep(0.05)
+            return await orig_answer()
+
+        wa.answer_incoming_call = _slow_answer  # type: ignore[method-assign]
+
+        await wa.simulate_incoming_call(caller_name="Mom", caller_number="+353871112222")
+        answer_task = asyncio.create_task(ata.simulate_answer())
+        await asyncio.sleep(0.01)
+        await ata.simulate_hangup()
+        await answer_task
+
+        assert orch.state == CallState.IDLE
+        assert wa.ended_count >= 1
+
+    asyncio.run(_run())
+
+
 def test_hangup_during_in_flight_dial_prevents_ghost_call(tmp_path: Path) -> None:
     async def _run() -> None:
         orch, ata, wa, _, _, _ = _make_harness(tmp_path)
