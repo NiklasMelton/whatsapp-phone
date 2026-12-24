@@ -246,7 +246,7 @@
     e.preventDefault();
     $("sd-msg").textContent = "Saving...";
     try {
-      await api("/api/speed-dial", {
+      const res = await api("/api/speed-dial", {
         method: "POST",
         body: JSON.stringify({
           key: $("sd-key").value,
@@ -257,7 +257,10 @@
       $("sd-key").value = "";
       $("sd-name").value = "";
       $("sd-phone").value = "";
-      $("sd-msg").textContent = "Saved!";
+      const savedEntry = res && res.entry;
+      $("sd-msg").textContent = savedEntry
+        ? `Saved! Dial ${savedEntry.key} -> ${savedEntry.phone}`
+        : "Saved!";
       loadSpeedDial();
     } catch (err) {
       $("sd-msg").textContent = err.message;

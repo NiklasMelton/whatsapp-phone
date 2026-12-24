@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import unicodedata
 from dataclasses import asdict, dataclass
 from enum import StrEnum
 from pathlib import Path
@@ -71,6 +72,11 @@ _TRUNK_ZERO_COUNTRY_CODES: tuple[str, ...] = (
 )
 
 
+def _strip_invisible_format_chars(value: str) -> str:
+    """Remove invisible Unicode format/bidi characters often pasted from Contacts/WhatsApp."""
+    return "".join(ch for ch in value if unicodedata.category(ch) != "Cf")
+
+
 def _strip_redundant_trunk_zero(candidate: str) -> str:
     """Drop a stray national trunk '0' right after country codes that forbid it."""
     for cc in _TRUNK_ZERO_COUNTRY_CODES:
@@ -79,6 +85,20 @@ def _strip_redundant_trunk_zero(candidate: str) -> str:
             if rest and not rest.startswith("0"):
                 return cc + rest
     return candidate
+
+
+def _canonicalize_stored_phone(phone: str) -> str:
+    """Repair legacy stored E.164 speed-dial numbers (e.g. stray trunk '0' or bidi marks)."""
+    cleaned = _strip_invisible_format_chars(phone).strip()
+    if not cleaned:
+        return ""
+    if cleaned.startswith("+"):
+        digits = re.sub(r"\D", "", cleaned)
+        if digits:
+            repaired = _strip_redundant_trunk_zero(digits)
+            if 7 <= len(repaired) <= 15 and not repaired.startswith("0"):
+                return f"+{repaired}"
+    return cleaned
 
 
 def normalize_phone_number(
@@ -103,7 +123,7 @@ def normalize_phone_number(
     """
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
 
-    cleaned = raw.strip()
+    cleaned = _strip_invisible_format_chars(raw).strip()
     # Handsets / ATAs may append ';' or '#' as a send terminator
     cleaned = cleaned.rstrip(";#").strip()
     if not cleaned:
@@ -190,7 +210,7 @@ class SpeedDialStore:
                 continue
             key = str(item.get("key", "")).strip()
             name = str(item.get("name", "")).strip()
-            phone = str(item.get("phone", "")).strip()
+            phone = _canonicalize_stored_phone(str(item.get("phone", "")))
             if key and phone:
                 entries.append(SpeedDialEntry(key=key, name=name or phone, phone=phone))
         return sorted(entries, key=lambda e: (len(e.key), e.key))
@@ -293,13 +313,23 @@ def resolve_dial_input(
     if key_candidate.isdigit():
         entry = speed_dial.lookup_by_key(key_candidate)
         if entry is not None:
-            return DialResolution(
-                kind=DialKind.SPEED_DIAL,
-                raw_input=raw_digits,
-                e164=entry.phone,
-                display_name=entry.name,
-                speed_dial_key=entry.key,
+            resolved_e164 = (
+                entry.phone
+                if entry.phone.startswith("+")
+                else normalize_phone_number(
+                    entry.phone,
+                    default_country_code=default_country_code,
+                    smart_us_uk_ie=smart_us_uk_ie,
+                )
             )
+            if resolved_e164:
+                return DialResolution(
+                    kind=DialKind.SPEED_DIAL,
+                    raw_input=raw_digits,
+                    e164=resolved_e164,
+                    display_name=entry.name,
+                    speed_dial_key=entry.key,
+                )
 
     normalized = normalize_phone_number(
         cleaned,

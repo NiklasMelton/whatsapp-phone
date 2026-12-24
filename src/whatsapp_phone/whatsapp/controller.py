@@ -830,22 +830,35 @@ class PlaywrightWhatsAppController:
                             if (isVis(el)) { el.click(); return {status: "dismissed"}; }
                         } catch (_) {}
                     }
+                    const invalidRe =
+                        /invalid|(?:isn['\u2019]t|is not|not)\s+(?:registered\s+)?on\s+whatsapp/i;
+                    const clickDialogOk = (root) => {
+                        const okBtn = [...root.querySelectorAll("button")].find(
+                            b => isVis(b) && /^(ok|close)$/i.test(
+                                (b.getAttribute("aria-label") || b.innerText || "").trim()
+                            )
+                        );
+                        if (okBtn) okBtn.click();
+                    };
                     const dlgNodes = document.querySelectorAll(
-                        "div[role='dialog'], div[data-animate-modal-popup='true']"
+                        "div[role='dialog'], div[role='alertdialog'], " +
+                        "div[data-animate-modal-popup='true']"
                     );
                     const dialogs = [...dlgNodes].filter(isVis);
                     for (const dlg of dialogs) {
-                        const txt = (dlg.innerText || "").toLowerCase();
-                        if (txt.includes("invalid")) {
-                            const okBtn = [...dlg.querySelectorAll("button")].find(
-                                b => isVis(b) && /^ok$/i.test((b.innerText || "").trim())
-                            );
-                            if (okBtn) okBtn.click();
+                        const txt = (dlg.innerText || "").trim();
+                        if (invalidRe.test(txt)) {
+                            clickDialogOk(dlg);
                             return {status: "invalid"};
                         }
                     }
                     const overlay = document.querySelector("[data-wds-dialog-overlay='true']");
                     if (isVis(overlay)) {
+                        const overlayTxt = (overlay.innerText || "").trim();
+                        if (invalidRe.test(overlayTxt)) {
+                            clickDialogOk(overlay);
+                            return {status: "invalid"};
+                        }
                         const callActive = callGuardSels.some(s => {
                             try {
                                 return isVis(document.querySelector(s));
@@ -940,6 +953,12 @@ class PlaywrightWhatsAppController:
 
             await asyncio.sleep(0.05)
 
+        header_title = await self._current_chat_header_title()
+        logger.warning(
+            "Timed out waiting for voice_call_button for %s (open_chat_header=%r)",
+            e164_phone,
+            header_title,
+        )
         self._record_selector_warning("voice_call_button")
         return CallAttemptResult.FAILED
 

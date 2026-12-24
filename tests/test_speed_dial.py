@@ -76,6 +76,11 @@ def test_normalize_phone_number(raw: str, default_cc: str, expected: str | None)
         ("004407911123456", "+353", "+447911123456"),
         ("+44 020 7946 0000", "+1", "+442079460000"),
         ("00390612345678", "+353", "+390612345678"),
+        # Invisible Unicode bidi/format marks pasted from Apple Contacts / WhatsApp
+        ("\u200e+353 83 197 7232", "+353", "+353831977232"),
+        ("\u202a+1 (816) 695-0982\u202c", "+353", "+18166950982"),
+        ("\u200e+353 1 234 567", "+353", "+3531234567"),
+        ("\ufeff+44 7911 123456", "+353", "+447911123456"),
     ],
 )
 def test_smart_us_uk_ie_normalization(raw: str, default_cc: str, expected: str) -> None:
@@ -83,6 +88,42 @@ def test_smart_us_uk_ie_normalization(raw: str, default_cc: str, expected: str) 
         normalize_phone_number(raw, default_country_code=default_cc, smart_us_uk_ie=True)
         == expected
     )
+
+
+def test_speed_dial_repairs_legacy_stored_numbers(tmp_path: Path) -> None:
+    import json
+
+    store = SpeedDialStore(tmp_path)
+    store.path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {"key": "1", "name": "Irish Legacy", "phone": "+3530831977232"},
+                    {"key": "2", "name": "UK Legacy", "phone": "\u200e+44 07911 123456"},
+                    {"key": "3", "name": "Italy Valid", "phone": "+390612345678"},
+                    {"key": "4", "name": "Local Raw", "phone": "087 555 1234"},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    entries = {e.key: e.phone for e in store.list_entries()}
+    assert entries["1"] == "+353831977232"
+    assert entries["2"] == "+447911123456"
+    assert entries["3"] == "+390612345678"
+
+    r1 = resolve_dial_input("1", store, default_country_code="+353", smart_us_uk_ie=True)
+    assert r1.kind == DialKind.SPEED_DIAL
+    assert r1.e164 == "+353831977232"
+
+    r2 = resolve_dial_input("2#", store, default_country_code="+353", smart_us_uk_ie=True)
+    assert r2.kind == DialKind.SPEED_DIAL
+    assert r2.e164 == "+447911123456"
+
+    r4 = resolve_dial_input("4", store, default_country_code="+353", smart_us_uk_ie=True)
+    assert r4.kind == DialKind.SPEED_DIAL
+    assert r4.e164 == "+353875551234"
 
 
 def test_speed_dial_crud_and_resolution(tmp_path: Path) -> None:
