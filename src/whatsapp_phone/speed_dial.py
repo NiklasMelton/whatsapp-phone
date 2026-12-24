@@ -51,6 +51,35 @@ _SERVICE_CODES: dict[str, DialKind] = {
     "**999": DialKind.SERVICE_WIFI_SETUP,
 }
 
+# Country codes that drop their national trunk '0' in E.164 (excludes countries like Italy +39
+# where landlines legitimately retain a leading '0' after the country code).
+_TRUNK_ZERO_COUNTRY_CODES: tuple[str, ...] = (
+    "353",
+    "44",
+    "33",
+    "49",
+    "31",
+    "32",
+    "41",
+    "43",
+    "46",
+    "61",
+    "64",
+    "27",
+    "81",
+    "82",
+)
+
+
+def _strip_redundant_trunk_zero(candidate: str) -> str:
+    """Drop a stray national trunk '0' right after country codes that forbid it."""
+    for cc in _TRUNK_ZERO_COUNTRY_CODES:
+        if candidate.startswith(f"{cc}0") and len(candidate) >= len(cc) + 8:
+            rest = candidate[len(cc) + 1 :]
+            if rest and not rest.startswith("0"):
+                return cc + rest
+    return candidate
+
 
 def normalize_phone_number(
     raw: str,
@@ -130,6 +159,8 @@ def normalize_phone_number(
         candidate = cc_digits + digits
     else:
         return None
+
+    candidate = _strip_redundant_trunk_zero(candidate)
 
     # ITU-T E.164 allows 7 to 15 digits (no leading zero in country code)
     if not (7 <= len(candidate) <= 15) or candidate.startswith("0"):
