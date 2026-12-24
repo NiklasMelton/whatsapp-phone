@@ -12,7 +12,7 @@
     <span class="badge" id="version-badge">v{{ status.version }}</span>
   </header>
 
-  <main class="container">
+  <main class="container{{ '' if status.wifi.connected else ' wifi-setup-only' }}" id="app-container">
     <!-- Live Status Cards -->
     <section class="grid-status">
       <div class="stat-card" id="card-wifi">
@@ -145,8 +145,11 @@
         </div>
         <button type="button" id="btn-wifi-forget" class="btn danger{{ '' if status.wifi.connected else ' hidden' }}">Forget Network</button>
       </div>
-      <p class="hint">
+      <p class="hint{{ '' if status.wifi.connected else ' hidden' }}" id="wifi-hint-connected">
         Forgetting the current network disconnects Wi-Fi and turns on the <strong>{{ status.settings.ap_ssid }}</strong> setup hotspot. If a new Wi-Fi password fails, the phone automatically returns to the <strong>{{ status.settings.ap_ssid }}</strong> network so it can never get locked out.
+      </p>
+      <p class="hint{{ ' hidden' if status.wifi.connected else '' }}" id="wifi-hint-setup">
+        Connect the phone to your home Wi-Fi network below. Once connected, all other settings will be available at <strong>http://{{ status.settings.hostname }}.local</strong>. If the Wi-Fi password fails, the <strong>{{ status.settings.ap_ssid }}</strong> hotspot returns automatically.
       </p>
       <button type="button" id="btn-scan-wifi" class="btn">Scan Nearby Wi-Fi Networks</button>
       <form id="wifi-form" class="stack-form">

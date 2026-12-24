@@ -99,18 +99,51 @@ def test_wifi_status_payload_and_ui_template_controls(tmp_path: Path) -> None:
     assert status["wifi"]["ip_address"] == "192.168.1.42"
     assert status["settings"]["ap_ssid"] == "WhatsAppPhone-Setup"
     assert status["settings"]["ap_ip"] == "192.168.4.1"
+    assert status["settings"]["hostname"] == "whatsapp-phone"
 
     web_dir = Path(__file__).resolve().parents[1] / "src" / "whatsapp_phone" / "web"
     html = (web_dir / "templates" / "index.html").read_text(encoding="utf-8")
+    css = (web_dir / "static" / "style.css").read_text(encoding="utf-8")
     js = (web_dir / "static" / "app.js").read_text(encoding="utf-8")
 
+    assert 'id="app-container"' in html
     assert 'id="wifi-current-box"' in html
     assert 'id="wifi-current-ssid"' in html
     assert 'id="btn-wifi-forget"' in html
     assert "Forget Network" in html
+    assert ".container.wifi-setup-only > :not(#section-wifi)" in css
     assert "btn-wifi-forget" in js
     assert "/api/wifi/forget" in js
     assert "renderWifiStatus" in js
+    assert "wifi-setup-only" in js
+
+
+def test_hotspot_mode_renders_wifi_only_ui(tmp_path: Path) -> None:
+    import asyncio
+    from jinja2 import Environment, FileSystemLoader
+
+    services = _make_services(tmp_path)
+    templates_dir = Path(__file__).resolve().parents[1] / "src" / "whatsapp_phone" / "web" / "templates"
+    env = Environment(loader=FileSystemLoader(str(templates_dir)))
+    template = env.get_template("index.html")
+
+    # Connected to Wi-Fi: full UI is available
+    connected_html = template.render(status=services.build_status_payload())
+    assert '<main class="container" id="app-container">' in connected_html
+    assert 'id="btn-wifi-forget" class="btn danger"' in connected_html
+    assert 'class="hint" id="wifi-hint-connected"' in connected_html
+    assert 'class="hint hidden" id="wifi-hint-setup"' in connected_html
+
+    # Hotspot mode: container gets wifi-setup-only so only #section-wifi is shown
+    asyncio.run(services.wifi.start_ap_mode())
+    ap_html = template.render(status=services.build_status_payload())
+    assert '<main class="container wifi-setup-only" id="app-container">' in ap_html
+    assert 'id="section-wifi"' in ap_html
+    assert "Setup Hotspot Active" in ap_html
+    assert 'id="btn-wifi-forget" class="btn danger hidden"' in ap_html
+    assert 'class="hint hidden" id="wifi-hint-connected"' in ap_html
+    assert 'class="hint" id="wifi-hint-setup"' in ap_html
+    assert "http://whatsapp-phone.local" in ap_html
 
 
 def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
@@ -125,6 +158,7 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
 
     index_connected = client.get("/")
     assert index_connected.status_code == 200
+    assert '<main class="container" id="app-container">' in index_connected.text
     assert "EirFiber_5G" in index_connected.text
     assert 'id="btn-wifi-forget"' in index_connected.text
     assert client.get("/api/health").json()["ok"] is True
@@ -198,5 +232,6 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
 
     index_ap = client.get("/")
     assert index_ap.status_code == 200
+    assert '<main class="container wifi-setup-only" id="app-container">' in index_ap.text
     assert "Setup Hotspot Active" in index_ap.text
     assert 'id="btn-wifi-forget" class="btn danger hidden"' in index_ap.text

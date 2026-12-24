@@ -18,7 +18,11 @@
   let qrTabActive = false;
   let waIsLinked = false;
   let qrTimer = null;
-  let currentWifi = { connected: false, ap_mode: false, ssid: null, ip_address: null };
+  let speedDialLoaded = false;
+  let wifiOnlyMode = $("app-container")
+    ? $("app-container").classList.contains("wifi-setup-only")
+    : false;
+  let currentWifi = { connected: !wifiOnlyMode, ap_mode: false, ssid: null, ip_address: null };
   let wifiApSsid = "WhatsAppPhone-Setup";
   let wifiApIp = "192.168.4.1";
 
@@ -38,7 +42,7 @@
   }
 
   function syncQrPolling() {
-    if (qrTabActive && !waIsLinked) {
+    if (qrTabActive && !waIsLinked && currentWifi.connected) {
       loadQrNow();
       if (!qrTimer) qrTimer = setInterval(loadQrNow, 10000);
     } else if (qrTimer) {
@@ -154,6 +158,23 @@
       const forgetBtn = $("btn-wifi-forget");
       if (forgetBtn) forgetBtn.classList.toggle("hidden", !currentWifi.connected);
     }
+
+    const isWifiOnly = !currentWifi.connected;
+    wifiOnlyMode = isWifiOnly;
+    const container = $("app-container");
+    if (container) {
+      container.classList.toggle("wifi-setup-only", isWifiOnly);
+    }
+    const hintConnected = $("wifi-hint-connected");
+    if (hintConnected) hintConnected.classList.toggle("hidden", isWifiOnly);
+    const hintSetup = $("wifi-hint-setup");
+    if (hintSetup) hintSetup.classList.toggle("hidden", !isWifiOnly);
+
+    if (isWifiOnly) {
+      syncQrPolling();
+    } else if (!speedDialLoaded) {
+      loadSpeedDial();
+    }
   }
 
   // Live Status Polling
@@ -214,6 +235,7 @@
   async function loadSpeedDial() {
     try {
       const { entries } = await api("/api/speed-dial");
+      speedDialLoaded = true;
       const list = $("speed-dial-list");
       list.innerHTML = "";
       if (!entries.length) {
@@ -344,6 +366,8 @@
     try {
       const res = await api("/api/wifi/forget", { method: "POST" });
       msgEl.textContent = res.message;
+      const wifiMsgEl = $("wifi-msg");
+      if (wifiMsgEl && wifiMsgEl !== msgEl) wifiMsgEl.textContent = res.message;
       if (res.wifi) renderWifiStatus(res.wifi);
       refreshStatus();
     } catch (err) {
@@ -357,8 +381,11 @@
           ssid: wifiApSsid,
           ip_address: wifiApIp,
         });
-        msgEl.textContent =
+        const fallbackMsg =
           `Wi-Fi forgotten and setup hotspot started. Connect your phone or computer to '${wifiApSsid}' and open http://${wifiApIp}.`;
+        msgEl.textContent = fallbackMsg;
+        const wifiMsgEl = $("wifi-msg");
+        if (wifiMsgEl && wifiMsgEl !== msgEl) wifiMsgEl.textContent = fallbackMsg;
       }
     } finally {
       if (triggerBtn) triggerBtn.disabled = false;
@@ -596,6 +623,6 @@
   });
 
   refreshStatus();
-  loadSpeedDial();
+  if (!wifiOnlyMode) loadSpeedDial();
   setInterval(refreshStatus, 3000);
 })();

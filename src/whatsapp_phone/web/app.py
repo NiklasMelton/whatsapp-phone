@@ -138,6 +138,7 @@ class AppServices:
                 "options_interval_sec": cfg.ata.options_interval_sec,
                 "ap_ssid": cfg.wifi.ap_ssid,
                 "ap_ip": cfg.wifi.ap_ip,
+                "hostname": cfg.wifi.hostname,
             },
             "updater": updater_state,
             "blocklist": self.read_blocklist(),
@@ -432,6 +433,7 @@ def create_app(services: AppServices) -> Any:
 
     @app.get("/", response_class=HTMLResponse)
     async def index(request: Request) -> Response:
+        await services.wifi.refresh_status()
         return templates.TemplateResponse(
             request=request,
             name="index.html",
