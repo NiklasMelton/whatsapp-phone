@@ -92,7 +92,7 @@ class ATAConfig:
     options_interval_sec: float = 15.0
     dhcp_lease_file: str = "/run/whatsapp-phone-ata-dhcp/leases"
     dial_plan: str = DEFAULT_ATA_DIAL_PLAN
-    no_key_timeout_sec: int = 2
+    no_key_timeout_sec: int = 4
 
 
 @dataclass(slots=True)
@@ -171,7 +171,7 @@ class AppConfig:
                     ata_raw.get("dhcp_lease_file", "/run/whatsapp-phone-ata-dhcp/leases")
                 ),
                 dial_plan=_migrate_dial_plan(str(ata_raw.get("dial_plan", DEFAULT_ATA_DIAL_PLAN))),
-                no_key_timeout_sec=max(1, min(15, int(ata_raw.get("no_key_timeout_sec", 2)))),
+                no_key_timeout_sec=max(1, min(15, int(ata_raw.get("no_key_timeout_sec", 4)))),
             ),
             wifi=WiFiConfig(
                 ap_ssid=str(wifi_raw.get("ap_ssid", "WhatsAppPhone-Setup")),

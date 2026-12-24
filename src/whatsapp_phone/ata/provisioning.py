@@ -37,19 +37,17 @@ def build_effective_dial_plan(
 
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
     if cc_digits == "1":
-        # NANP (+1): 10-digit & 11-digit numbers + service codes send immediately (0s);
-        # 1-4 digit speed dials & international (011/00) send after P85 timeout or '#'.
-        return (
-            "{ [2-9]xxxxxxxxx | 1[2-9]xxxxxxxxx | 011x+ | 00x+ "
-            "| *0 | **999 | x | xx | xxx | xxxx }"
-        )
+        # NANP (+1): 10-digit & 11-digit numbers + service codes send immediately (0s) once
+        # complete; x+ at the far right allows speed dials & international numbers to wait
+        # for P85 (safe for rotary pulse dialing) without firing prematurely on digit 1.
+        return "{ [2-9]xxxxxxxxx | 1[2-9]xxxxxxxxx | 011x+ | 00x+ | *0 | **999 | x+ }"
     if cc_digits == "353":
         # Ireland (+353): 10-digit Irish mobiles (083/085/086/087/089) & service codes send
-        # immediately (0s); landlines, international (00), & speed dials use P85 or '#'.
-        return "{ 08[35679]xxxxxxx | 0[1-79]x+ | 00x+ | *0 | **999 | x | xx | xxx | xxxx }"
+        # immediately (0s); landlines, international (00), & speed dials wait for P85 or '#'.
+        return "{ 08[35679]xxxxxxx | 0[1-79]x+ | 00x+ | *0 | **999 | x+ }"
     if cc_digits == "44":
         # UK (+44): 11-digit mobiles (07...) & service codes send immediately (0s).
-        return "{ 07xxxxxxxxx | 0[12389]x+ | 00x+ | *0 | **999 | x | xx | xxx | xxxx }"
+        return "{ 07xxxxxxxxx | 0[12389]x+ | 00x+ | *0 | **999 | x+ }"
     return "{ *0 | **999 | x+ | *x+ | **x+ | *xx*x+ }"
 
 

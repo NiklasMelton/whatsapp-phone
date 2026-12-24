@@ -23,7 +23,7 @@ def test_default_config_targets_ireland_and_ht801_defaults(tmp_path: Path) -> No
     assert cfg.ata.sip_port == 5060
     assert cfg.ata.sip_user == "1001"
     assert cfg.ata.dial_plan == "auto"
-    assert cfg.ata.no_key_timeout_sec == 2
+    assert cfg.ata.no_key_timeout_sec == 4
     assert cfg.wifi.ap_ssid == "WhatsAppPhone-Setup"
     assert cfg.wifi.ap_ip == "192.168.4.1"
 
