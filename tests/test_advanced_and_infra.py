@@ -170,12 +170,30 @@ def test_sync_pipewire_and_ata_dhcp_configs(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]
     audio_dest = tmp_path / "pipewire.conf.d" / "51-whatsapp-phone-audio.conf"
     pulse_dest = tmp_path / "pipewire-pulse.conf.d" / "51-whatsapp-phone-pulse.conf"
+    wp_dest = tmp_path / "wireplumber.conf.d" / "51-whatsapp-phone-audio.conf"
     dhcp_dest = tmp_path / "whatsapp-phone" / "dnsmasq-ata.conf"
 
-    assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is True
+    assert (
+        sync_pipewire_configs(
+            repo_root,
+            audio_dest=audio_dest,
+            pulse_dest=pulse_dest,
+            wireplumber_dest=wp_dest,
+        )
+        is True
+    )
     assert "default.clock.quantum" in audio_dest.read_text(encoding="utf-8")
     assert "pulse.default.tlength" in pulse_dest.read_text(encoding="utf-8")
-    assert sync_pipewire_configs(repo_root, audio_dest=audio_dest, pulse_dest=pulse_dest) is False
+    assert "monitor.alsa = disabled" in wp_dest.read_text(encoding="utf-8")
+    assert (
+        sync_pipewire_configs(
+            repo_root,
+            audio_dest=audio_dest,
+            pulse_dest=pulse_dest,
+            wireplumber_dest=wp_dest,
+        )
+        is False
+    )
 
     assert sync_ata_dhcp_config(repo_root, dhcp_dest=dhcp_dest) is True
     assert "dhcp-option=66" in dhcp_dest.read_text(encoding="utf-8")

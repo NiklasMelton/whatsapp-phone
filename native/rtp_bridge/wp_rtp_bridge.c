@@ -7,16 +7,17 @@
  * streams (PA_STREAM_ADJUST_LATENCY).
  *
  * Low-latency design:
- *   1. Async libpulse streams with PA_STREAM_ADJUST_LATENCY and strictly
- *      capped maxlength/tlength/fragsize (no 2s desktop defaults).
+ *   1. Async libpulse streams with PA_STREAM_ADJUST_LATENCY and bounded
+ *      maxlength/tlength/fragsize (sized cleanly for 20 ms RTP frames).
  *   2. Bounded downlink ringbuffer with prime hysteresis (~25 ms) and
  *      high-water trimming (~55 ms) to absorb PipeWire quantum jitter cleanly.
  *   3. Single-threaded poll() UDP I/O loop with strict CLOCK_MONOTONIC 20 ms
  *      RTP TX pacing and RFC 3550 framing.
- *   4. Non-blocking uplink writes bounded by pa_stream_writable_size(), so
- *      clock drift or paused sinks drop excess instead of accumulating lag.
- *   5. RFC 4733 DTMF telephone-event detection: skips DTMF packets from the
- *      audio decoder (preventing clicks) and prints `DTMF:<key>` to stdout.
+ *   4. Non-blocking uplink writes capped to pa_stream_writable_size() (keeping
+ *      newest samples rather than discarding entire 20 ms frames), so clock
+ *      drift never accumulates lag or stalls playback prebuf.
+ *   5. Auto-decodes both G.711 PCMU (PT 0) and PCMA (PT 8) on RX, and handles
+ *      RFC 4733 DTMF telephone-event packets without audio clicks.
  *
  * Build: make -C native/rtp_bridge
  * Usage: wp-rtp-bridge --bind-ip 0.0.0.0 --local-port 16384 \
@@ -55,13 +56,13 @@
 #define RTP_PT_PCMU 0U
 #define RTP_PT_PCMA 8U
 
-/* Bounded latency targets (milliseconds) */
+/* Bounded latency targets (milliseconds), sized for 20 ms (320-byte) RTP frames */
 #define PA_CAPTURE_FRAG_MS 10U
 #define PA_CAPTURE_MAX_MS 60U
 #define PA_PLAYBACK_PREBUF_MS 20U
-#define PA_PLAYBACK_TLENGTH_MS 35U
+#define PA_PLAYBACK_TLENGTH_MS 60U
 #define PA_PLAYBACK_MINREQ_MS 10U
-#define PA_PLAYBACK_MAX_MS 80U
+#define PA_PLAYBACK_MAX_MS 120U
 
 #define DL_PRIME_MS 25U
 #define DL_TARGET_MS 25U
@@ -262,6 +263,14 @@ static bool dl_rb_pop(dl_ringbuf_t *rb, uint8_t *dst, size_t n) {
     return true;
 }
 
+static void dl_rb_stats(dl_ringbuf_t *rb, size_t *out_len, uint64_t *out_drop, uint64_t *out_und) {
+    pthread_mutex_lock(&rb->lock);
+    *out_len = rb->len;
+    *out_drop = rb->dropped_bytes;
+    *out_und = rb->underruns;
+    pthread_mutex_unlock(&rb->lock);
+}
+
 /* --- Async PulseAudio / PipeWire Context --- */
 
 typedef struct {
@@ -275,7 +284,9 @@ typedef struct {
     bool ctx_failed;
     bool cap_ready;
     bool play_ready;
+    uint64_t ul_written_bytes;
     uint64_t ul_dropped_bytes;
+    int32_t rx_peak;
 } pa_bridge_t;
 
 static void pa_ctx_state_cb(pa_context *c, void *userdata) {
@@ -469,6 +480,25 @@ static int pa_bridge_init(
     }
 
     bool ok = b->cap_ready && b->play_ready && !b->ctx_failed;
+    if (ok) {
+        const pa_buffer_attr *eff_cap = pa_stream_get_buffer_attr(b->cap_stream);
+        const pa_buffer_attr *eff_play = pa_stream_get_buffer_attr(b->play_stream);
+        if (eff_cap && eff_play) {
+            fprintf(
+                stderr,
+                "INFO PA streams ready rate=%u cap(frag=%u,max=%u) "
+                "play(tlen=%u,prebuf=%u,minreq=%u,max=%u)\n",
+                rate,
+                eff_cap->fragsize,
+                eff_cap->maxlength,
+                eff_play->tlength,
+                eff_play->prebuf,
+                eff_play->minreq,
+                eff_play->maxlength
+            );
+            fflush(stderr);
+        }
+    }
     pa_threaded_mainloop_unlock(b->ml);
     if (!ok) {
         fprintf(stderr, "wp-rtp-bridge: PulseAudio streams failed to become ready\n");
@@ -482,13 +512,46 @@ static void pa_bridge_write_uplink(pa_bridge_t *b, const int16_t *pcm, size_t nb
     if (!b->ml || !b->play_stream || nbytes == 0) {
         return;
     }
+
+    size_t nsamples = nbytes / sizeof(int16_t);
+    for (size_t i = 0; i < nsamples; i++) {
+        int32_t a = (pcm[i] < 0) ? -(int32_t)pcm[i] : (int32_t)pcm[i];
+        if (a > b->rx_peak) {
+            b->rx_peak = a;
+        }
+    }
+
     pa_threaded_mainloop_lock(b->ml);
-    if (pa_stream_get_state(b->play_stream) == PA_STREAM_READY) {
-        size_t avail = pa_stream_writable_size(b->play_stream);
-        if (avail >= nbytes) {
-            (void)pa_stream_write(b->play_stream, pcm, nbytes, NULL, 0, PA_SEEK_RELATIVE);
+    if (pa_stream_get_state(b->play_stream) != PA_STREAM_READY) {
+        pa_threaded_mainloop_unlock(b->ml);
+        return;
+    }
+
+    size_t writable = pa_stream_writable_size(b->play_stream);
+    if (writable == (size_t)-1) {
+        pa_threaded_mainloop_unlock(b->ml);
+        return;
+    }
+
+    const uint8_t *src = (const uint8_t *)pcm;
+    size_t to_write = nbytes;
+    if (writable < to_write) {
+        size_t aligned_w = writable & ~(size_t)1U;
+        b->ul_dropped_bytes += (to_write - aligned_w);
+        if (aligned_w > 0) {
+            /* Keep newest portion of the frame instead of discarding the entire packet */
+            src += (to_write - aligned_w);
+        }
+        to_write = aligned_w;
+    }
+
+    if (to_write > 0) {
+        if (pa_stream_write(b->play_stream, src, to_write, NULL, 0, PA_SEEK_RELATIVE) < 0) {
+            fprintf(stderr, "ERROR pa_stream_write: %s\n",
+                    pa_strerror(pa_context_errno(b->ctx)));
+            b->ctx_failed = true;
         } else {
-            b->ul_dropped_bytes += nbytes;
+            b->ul_written_bytes += to_write;
         }
     }
     pa_threaded_mainloop_unlock(b->ml);
@@ -617,7 +680,7 @@ int main(int argc, char **argv) {
 
     fprintf(
         stderr,
-        "wp-rtp-bridge: active codec=%s(pt=%u) local=%s:%d remote=%s:%d\n",
+        "INFO active codec=%s(pt=%u) local=%s:%d remote=%s:%d\n",
         use_ulaw ? "PCMU" : "PCMA",
         (unsigned)audio_pt,
         bind_ip,
@@ -625,17 +688,27 @@ int main(int argc, char **argv) {
         remote_ip,
         remote_port
     );
+    fflush(stderr);
 
     uint16_t tx_seq = (uint16_t)(monotonic_ns() & 0xFFFFU);
     uint32_t tx_ts = (uint32_t)(monotonic_ns() & 0xFFFFFFFFU);
     uint32_t tx_ssrc = (uint32_t)((monotonic_ns() ^ ((uint64_t)getpid() << 16)) & 0xFFFFFFFFU);
     bool first_tx = true;
+    bool logged_first_rx = false;
 
     bool has_last_dtmf_ts = false;
     uint32_t last_dtmf_ts = 0;
 
+    uint64_t rx_pkts = 0;
+    uint64_t rx_ignored_pt = 0;
+    uint64_t tx_pkts = 0;
+    int last_rx_pt = -1;
+
     uint64_t frame_interval_ns = (uint64_t)RTP_FRAME_MS * 1000000ULL;
-    uint64_t next_tx_ns = monotonic_ns() + frame_interval_ns;
+    uint64_t start_ns = monotonic_ns();
+    uint64_t next_tx_ns = start_ns + frame_interval_ns;
+    /* Emit first STATS after 3s, then every 5s */
+    uint64_t last_stats_ns = (start_ns > 2000000000ULL) ? (start_ns - 2000000000ULL) : 0ULL;
 
     uint8_t rx_buf[RTP_PACKET_MAX];
     int16_t rx_pcm[RTP_PACKET_MAX];
@@ -663,7 +736,16 @@ int main(int argc, char **argv) {
         int pr = poll(&pfd, 1, timeout_ms);
         if (pr > 0 && (pfd.revents & POLLIN)) {
             for (;;) {
-                ssize_t n = recvfrom(sock, rx_buf, sizeof(rx_buf), 0, NULL, NULL);
+                struct sockaddr_in peer_addr;
+                socklen_t peer_len = sizeof(peer_addr);
+                ssize_t n = recvfrom(
+                    sock,
+                    rx_buf,
+                    sizeof(rx_buf),
+                    0,
+                    (struct sockaddr *)&peer_addr,
+                    &peer_len
+                );
                 if (n < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK) {
                         break;
@@ -718,14 +800,33 @@ int main(int argc, char **argv) {
                     continue;
                 }
 
-                if (pt != audio_pt) {
+                if (pt != RTP_PT_PCMU && pt != RTP_PT_PCMA) {
+                    rx_ignored_pt++;
                     continue;
                 }
                 if (payload_len > RTP_PACKET_MAX) {
                     payload_len = RTP_PACKET_MAX;
                 }
 
-                if (use_ulaw) {
+                if (!logged_first_rx) {
+                    char peer_ip[INET_ADDRSTRLEN] = {0};
+                    (void)inet_ntop(AF_INET, &peer_addr.sin_addr, peer_ip, sizeof(peer_ip));
+                    fprintf(
+                        stderr,
+                        "INFO first RTP RX from %s:%u pt=%u len=%zu\n",
+                        peer_ip,
+                        (unsigned)ntohs(peer_addr.sin_port),
+                        (unsigned)pt,
+                        payload_len
+                    );
+                    fflush(stderr);
+                    logged_first_rx = true;
+                }
+
+                rx_pkts++;
+                last_rx_pt = (int)pt;
+
+                if (pt == RTP_PT_PCMU) {
                     for (size_t i = 0; i < payload_len; i++) {
                         rx_pcm[i] = ulaw_to_linear(payload[i]);
                     }
@@ -776,6 +877,7 @@ int main(int argc, char **argv) {
             );
 
             first_tx = false;
+            tx_pkts++;
             tx_seq++;
             tx_ts += RTP_FRAME_SAMPLES;
             next_tx_ns += frame_interval_ns;
@@ -786,6 +888,34 @@ int main(int argc, char **argv) {
                 next_tx_ns = now + frame_interval_ns;
                 break;
             }
+        }
+
+        if (now >= last_stats_ns + 5000000000ULL) {
+            last_stats_ns = now;
+            size_t dl_len = 0;
+            uint64_t dl_drop = 0;
+            uint64_t dl_und = 0;
+            dl_rb_stats(&pa.dl_rb, &dl_len, &dl_drop, &dl_und);
+            uint32_t dl_ms = (uint32_t)((dl_len * 1000U) / (RTP_SAMPLE_RATE * 2U));
+            int32_t rx_peak = pa.rx_peak;
+            pa.rx_peak = 0;
+            fprintf(
+                stderr,
+                "STATS rx_pkts=%llu rx_pt=%d rx_ign=%llu rx_peak=%d "
+                "tx_pkts=%llu dl_ms=%u dl_drop_b=%llu dl_und=%llu "
+                "ul_wr_b=%llu ul_drop_b=%llu\n",
+                (unsigned long long)rx_pkts,
+                last_rx_pt,
+                (unsigned long long)rx_ignored_pt,
+                rx_peak,
+                (unsigned long long)tx_pkts,
+                dl_ms,
+                (unsigned long long)dl_drop,
+                (unsigned long long)dl_und,
+                (unsigned long long)pa.ul_written_bytes,
+                (unsigned long long)pa.ul_dropped_bytes
+            );
+            fflush(stderr);
         }
     }
 

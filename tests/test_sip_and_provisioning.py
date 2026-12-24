@@ -305,10 +305,14 @@ def test_sip_gateway_register_outgoing_incoming_and_cancel_flows() -> None:
             assert r183.status_code == 183
             assert parse_sdp(r183.body) is not None
 
-            await gw.notify_call_active("+353871112222", incoming=False)
+            await gw.notify_outgoing_alerting("+353871112222")
             r200_inv, _ = tx.pop_msg()
             assert isinstance(r200_inv, SipResponse)
             assert r200_inv.status_code == 200
+
+            # Subsequent notify_call_active is a clean no-op once 200 OK was already sent
+            await gw.notify_call_active("+353871112222", incoming=False)
+            assert not tx.sent
 
             # ACK + SIP INFO DTMF + BYE from HT801
             ack = SipRequest(

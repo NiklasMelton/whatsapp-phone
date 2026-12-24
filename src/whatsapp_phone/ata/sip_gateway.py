@@ -136,6 +136,7 @@ class GrandstreamSIPGateway:
         self._nonces: dict[str, float] = {}
         self._rtp_proc: asyncio.subprocess.Process | None = None
         self._rtp_stdout_task: asyncio.Task[None] | None = None
+        self._rtp_stderr_task: asyncio.Task[None] | None = None
         self._keepalive_task: asyncio.Task[None] | None = None
         self._next_rtp_port: int = ata_config.rtp_port_min
         self._options_cseq: int = 1
@@ -273,11 +274,15 @@ class GrandstreamSIPGateway:
         logger.info("Sent SIP 183 Session Progress (early media) to HT801 for %s", number)
 
     async def notify_outgoing_alerting(self, number: str) -> None:
-        # Early media 183 is already open so WhatsApp's real ringback plays into the handset.
+        # Answer with 200 OK as soon as WhatsApp starts ringing so HT801 v2 exits
+        # early-media (183) mode and unmutes its FXS microphone immediately.
         dialog = self._dialog
-        if dialog is not None and dialog.direction == "outbound_from_ata":
-            if not dialog.early_media_sent and not dialog.answered:
-                await self.notify_outgoing_dialing(number)
+        if dialog is None or dialog.direction != "outbound_from_ata":
+            return
+        await self._start_rtp_for_dialog(dialog)
+        if not dialog.answered:
+            await self._send_200_ok_for_inbound_invite(dialog)
+            logger.info("Sent SIP 200 OK to HT801 for alerting outgoing call %s", number)
 
     async def notify_call_active(self, number: str, *, incoming: bool) -> None:
         dialog = self._dialog
@@ -364,11 +369,13 @@ class GrandstreamSIPGateway:
             await asyncio.sleep(0.15)
 
     async def close_audio(self) -> None:
-        if self._rtp_stdout_task is not None:
-            self._rtp_stdout_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._rtp_stdout_task
-            self._rtp_stdout_task = None
+        for task_attr in ("_rtp_stdout_task", "_rtp_stderr_task"):
+            task: asyncio.Task[None] | None = getattr(self, task_attr)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+                setattr(self, task_attr, None)
 
         proc = self._rtp_proc
         self._rtp_proc = None
@@ -844,7 +851,7 @@ class GrandstreamSIPGateway:
             else (CODEC_PCMA, CODEC_PCMU)
         )
         sdp = build_sdp(
-            local_ip=self.ata_config.server_ip,
+            local_ip=self._resolve_local_ip_for_peer(dialog.remote_addr[0]),
             local_port=dialog.local_rtp_port,
             codecs=codecs,
             dtmf_pt=dialog.dtmf_pt,
@@ -981,11 +988,23 @@ class GrandstreamSIPGateway:
         if dialog.local_rtp_port is None:
             dialog.local_rtp_port = self._allocate_rtp_port()
         return build_sdp(
-            local_ip=self.ata_config.server_ip,
+            local_ip=self._resolve_local_ip_for_peer(dialog.remote_addr[0]),
             local_port=dialog.local_rtp_port,
             codecs=(dialog.codec,),
             dtmf_pt=dialog.dtmf_pt,
         )
+
+    def _resolve_local_ip_for_peer(self, peer_ip: str) -> str:
+        """Resolve local IPv4 routed toward the HT801 v2, falling back to configured server_ip."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect((peer_ip, 5060))
+                local_ip = str(probe.getsockname()[0])
+                if local_ip and not local_ip.startswith("127.") and local_ip != "0.0.0.0":
+                    return local_ip
+        except OSError:
+            pass
+        return self.ata_config.server_ip
 
     def _response_vias(self, req: SipRequest, src_ip: str, src_port: int) -> list[str]:
         vias = req.via_headers
@@ -1076,6 +1095,7 @@ class GrandstreamSIPGateway:
             stderr=asyncio.subprocess.PIPE,
         )
         self._rtp_stdout_task = asyncio.create_task(self._read_rtp_stdout(self._rtp_proc))
+        self._rtp_stderr_task = asyncio.create_task(self._read_rtp_stderr(self._rtp_proc))
 
     async def _read_rtp_stdout(self, proc: asyncio.subprocess.Process) -> None:
         if proc.stdout is None:
@@ -1089,6 +1109,20 @@ class GrandstreamSIPGateway:
                 if text.startswith("DTMF:") and len(text) >= 6:
                     tone = text[5]
                     await self._emit(DtmfCommandEvent(tone=tone))
+        except asyncio.CancelledError:
+            return
+
+    async def _read_rtp_stderr(self, proc: asyncio.subprocess.Process) -> None:
+        if proc.stderr is None:
+            return
+        try:
+            while True:
+                line = await proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="ignore").strip()
+                if text:
+                    logger.info("wp-rtp-bridge: %s", text)
         except asyncio.CancelledError:
             return
 

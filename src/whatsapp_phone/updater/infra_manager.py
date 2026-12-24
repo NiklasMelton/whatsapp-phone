@@ -28,6 +28,9 @@ DEFAULT_PIPEWIRE_AUDIO_CONF_PATH = Path(
 DEFAULT_PIPEWIRE_PULSE_CONF_PATH = Path(
     "/etc/pipewire/pipewire-pulse.conf.d/51-whatsapp-phone-pulse.conf"
 )
+DEFAULT_WIREPLUMBER_CONF_PATH = Path(
+    "/etc/wireplumber/wireplumber.conf.d/51-whatsapp-phone-audio.conf"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,13 +113,16 @@ def sync_pipewire_configs(
     release_dir: Path,
     audio_dest: Path = DEFAULT_PIPEWIRE_AUDIO_CONF_PATH,
     pulse_dest: Path = DEFAULT_PIPEWIRE_PULSE_CONF_PATH,
+    wireplumber_dest: Path = DEFAULT_WIREPLUMBER_CONF_PATH,
 ) -> bool:
-    """Sync PipeWire and pipewire-pulse low-latency configs from release if changed."""
+    """Sync PipeWire, pipewire-pulse, and WirePlumber configs from release if changed."""
     audio_src = release_dir / "install" / "config" / "pipewire" / "51-whatsapp-phone-audio.conf"
     pulse_src = release_dir / "install" / "config" / "pipewire" / "51-whatsapp-phone-pulse.conf"
+    wp_src = release_dir / "install" / "config" / "wireplumber" / "51-whatsapp-phone-audio.conf"
     audio_changed = _sync_file_if_changed(audio_src, audio_dest)
     pulse_changed = _sync_file_if_changed(pulse_src, pulse_dest)
-    return audio_changed or pulse_changed
+    wp_changed = _sync_file_if_changed(wp_src, wireplumber_dest)
+    return audio_changed or pulse_changed or wp_changed
 
 
 async def apply_infra_manifest(

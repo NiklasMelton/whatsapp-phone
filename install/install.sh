@@ -84,11 +84,15 @@ chown -R "${APP_USER}:${APP_USER}" "${RELEASE_DIR}"
 ln -sfn "${RELEASE_DIR}" "${INSTALL_ROOT}/.current.next"
 mv -Tf "${INSTALL_ROOT}/.current.next" "${INSTALL_ROOT}/current"
 
-# 6. Install PipeWire, dnsmasq (AP + ATA), Avahi, Journald, NetworkManager, and Watchdog configs
+# 6. Install PipeWire, WirePlumber, dnsmasq (AP + ATA), Avahi, Journald, NetworkManager, and Watchdog configs
 install -Dm644 "${REPO_ROOT}/install/config/pipewire/51-whatsapp-phone-audio.conf" \
   /etc/pipewire/pipewire.conf.d/51-whatsapp-phone-audio.conf
 install -Dm644 "${REPO_ROOT}/install/config/pipewire/51-whatsapp-phone-pulse.conf" \
   /etc/pipewire/pipewire-pulse.conf.d/51-whatsapp-phone-pulse.conf
+install -Dm644 "${REPO_ROOT}/install/config/wireplumber/51-whatsapp-phone-audio.conf" \
+  /etc/wireplumber/wireplumber.conf.d/51-whatsapp-phone-audio.conf
+rm -f /etc/wireplumber/wireplumber.conf.d/51-whatsapp-phone-bt.conf \
+  /etc/wireplumber/bluetooth.lua.d/51-whatsapp-phone-bt.lua
 install -Dm644 "${REPO_ROOT}/install/config/dnsmasq/whatsapp-phone-ap.conf" \
   /etc/whatsapp-phone/dnsmasq-ap.conf
 install -Dm644 "${REPO_ROOT}/install/config/dnsmasq/whatsapp-phone-ata.conf" \
