@@ -1,0 +1,20 @@
+{
+  "call_failed.wav": "Sorry, that call could not be placed. Please hang up and try again.",
+  "digits/0.wav": "zero",
+  "digits/1.wav": "one",
+  "digits/2.wav": "two",
+  "digits/3.wav": "three",
+  "digits/4.wav": "four",
+  "digits/5.wav": "five",
+  "digits/6.wav": "six",
+  "digits/7.wav": "seven",
+  "digits/8.wav": "eight",
+  "digits/9.wav": "nine",
+  "digits/dot.wav": "dot",
+  "invalid_number.wav": "That number could not be dialed. Please check the number and try again.",
+  "no_internet.wav": "There is no internet connection. Please dial star star 9 9 9 hash to set up Wi-Fi.",
+  "number_not_on_whatsapp.wav": "Sorry, that phone number is not on WhatsApp.",
+  "ready.wav": "WhatsApp Phone is connected and ready.",
+  "whatsapp_not_linked.wav": "WhatsApp is not linked yet. Please open whatsapp dash phone dot local on your mobile phone.",
+  "wifi_setup_started.wav": "Wi-Fi setup mode has started. On your mobile phone, connect to WhatsApp Phone Setup."
+}

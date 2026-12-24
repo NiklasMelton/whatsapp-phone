@@ -12,7 +12,7 @@ usage() {
 Usage: sudo bash install/install.sh [OPTIONS]
 
 Options:
-  --clean        Wipe and rebuild the release directory, virtualenv, native binary, and prompts
+  --clean        Wipe and rebuild the release directory, virtualenv, and native binary
   --upgrade-apt  Run apt-get update/install even if all required packages are already installed
   -h, --help     Show this help message
 EOF
@@ -233,11 +233,8 @@ else
 fi
 
 echo "Checking offline voice prompts..."
-if [[ "${CLEAN_INSTALL}" -eq 1 ]]; then
-  python3 "${RELEASE_DIR}/scripts/generate_prompts.py" --force || true
-else
-  python3 "${RELEASE_DIR}/scripts/generate_prompts.py" || true
-fi
+# Preserve bundled high-quality Kokoro WAV prompts; only synthesize missing or modified clips
+python3 "${RELEASE_DIR}/scripts/generate_prompts.py" || true
 
 # Fingerprint Python dependencies vs local package source so we only reinstall what changed
 VENV_DIR="${RELEASE_DIR}/.venv"
