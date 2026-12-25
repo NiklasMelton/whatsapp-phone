@@ -39,6 +39,7 @@ class WhatsAppStatus:
 class WhatsAppIncomingCallEvent:
     caller_name: str
     caller_number: str = ""
+    is_video: bool = False
 
 
 @dataclass(frozen=True, slots=True)

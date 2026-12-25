@@ -271,3 +271,102 @@ def test_service_codes_and_dtmf(tmp_path: Path) -> None:
         assert orch.state == CallState.IDLE
 
     asyncio.run(_run())
+
+
+def test_slow_outgoing_dial_plays_connecting_prompt_and_cancels_cleanly(tmp_path: Path) -> None:
+    async def _run() -> None:
+        orch, ata, wa, prompts, _, _ = _make_harness(tmp_path)
+        orch._connecting_prompt_delay_sec = 0.02
+
+        # 1. Fast dial (< delay) does NOT play "Connecting."
+        wa.dial_delay_sec = 0.0
+        await ata.simulate_dial("1")
+        assert prompts.played_prompts == []
+        assert orch.state == CallState.OUTGOING_RINGING
+        await ata.simulate_hangup()
+
+        # 2. Slow dial (> delay) plays "Connecting." while waiting
+        wa.dial_delay_sec = 0.06
+        await ata.simulate_dial("1")
+        assert prompts.played_prompts == [VoicePrompt.CONNECTING]
+        assert orch.state == CallState.OUTGOING_RINGING
+        await ata.simulate_hangup()
+
+        # 3. Slow dial to number not on WhatsApp plays Connecting then Number Not On WhatsApp
+        prompts.played_prompts.clear()
+        await ata.simulate_dial("2")
+        assert prompts.played_prompts == [
+            VoicePrompt.CONNECTING,
+            VoicePrompt.NUMBER_NOT_ON_WHATSAPP,
+        ]
+        assert orch.state == CallState.IDLE
+
+        # 4. Hangup while slow dial + Connecting prompt are in progress cancels playback
+        prompts.played_prompts.clear()
+        prompt_started = asyncio.Event()
+        prompt_hold = asyncio.Event()
+
+        async def _blocking_prompt(p: VoicePrompt) -> None:
+            prompts.played_prompts.append(p)
+            prompt_started.set()
+            await prompt_hold.wait()
+
+        prompts.play_prompt = _blocking_prompt  # type: ignore[method-assign]
+        wa.dial_delay_sec = 0.25
+        dial_task = asyncio.create_task(ata.simulate_dial("1"))
+        await prompt_started.wait()
+        await ata.simulate_hangup()
+        prompt_hold.set()
+        await dial_task
+        assert prompts.played_prompts == [VoicePrompt.CONNECTING]
+        assert getattr(prompts, "cancel_count", 0) >= 1
+        assert orch.state == CallState.IDLE
+
+    asyncio.run(_run())
+
+
+def test_incoming_video_call_plays_answering_video_call_prompt(tmp_path: Path) -> None:
+    async def _run() -> None:
+        orch, ata, wa, prompts, _, _ = _make_harness(tmp_path)
+        orch._video_answer_prompt_delay_sec = 0.01
+
+        # 1. Voice call answering quickly plays no prompt
+        wa.answer_delay_sec = 0.0
+        await wa.simulate_incoming_call(caller_name="Mom", caller_number="+353871112222")
+        assert orch.snapshot().is_video is False
+        await ata.simulate_answer()
+        await asyncio.sleep(0.03)
+        assert prompts.played_prompts == []
+        assert orch.state == CallState.IN_CALL
+        await ata.simulate_hangup()
+
+        # 2. Incoming video call plays "Answering video call." in parallel with answer
+        wa.answer_delay_sec = 0.04
+        await wa.simulate_incoming_call(
+            caller_name="Mom", caller_number="+353871112222", is_video=True
+        )
+        assert orch.snapshot().is_video is True
+        await ata.simulate_answer()
+        await asyncio.sleep(0.03)
+        assert prompts.played_prompts == [VoicePrompt.ANSWERING_VIDEO_CALL]
+        assert orch.state == CallState.IN_CALL
+        assert wa.answered_count == 2
+        await ata.simulate_hangup()
+        assert orch.snapshot().is_video is False
+
+        # 3. Late video-flag upgrade while still ringing still triggers video prompt
+        prompts.played_prompts.clear()
+        await wa.simulate_incoming_call(
+            caller_name="Mom", caller_number="+353871112222", is_video=False
+        )
+        assert orch.snapshot().is_video is False
+        await wa.simulate_incoming_call(
+            caller_name="Mom", caller_number="+353871112222", is_video=True
+        )
+        assert orch.snapshot().is_video is True
+        await ata.simulate_answer()
+        await asyncio.sleep(0.03)
+        assert prompts.played_prompts == [VoicePrompt.ANSWERING_VIDEO_CALL]
+        await ata.simulate_hangup()
+
+    asyncio.run(_run())

@@ -30,6 +30,7 @@ class MockWhatsAppController:
         self.invalid_numbers: set[str] = set()
         self.failing_numbers: set[str] = set()
         self.dial_delay_sec: float = 0.0
+        self.answer_delay_sec: float = 0.0
         self.placed_calls: list[str] = []
         self.answered_count: int = 0
         self.declined_count: int = 0
@@ -85,6 +86,8 @@ class MockWhatsAppController:
         return CallAttemptResult.RINGING
 
     async def answer_incoming_call(self) -> bool:
+        if self.answer_delay_sec > 0:
+            await asyncio.sleep(self.answer_delay_sec)
         if not self.answer_succeeds:
             return False
         self.answered_count += 1
@@ -115,10 +118,20 @@ class MockWhatsAppController:
         return self.qr_png_bytes
 
     # Test simulation helpers
-    async def simulate_incoming_call(self, caller_name: str, caller_number: str = "") -> None:
+    async def simulate_incoming_call(
+        self,
+        caller_name: str,
+        caller_number: str = "",
+        *,
+        is_video: bool = False,
+    ) -> None:
         self.active_call_peer = caller_number or caller_name
         await self._emit(
-            WhatsAppIncomingCallEvent(caller_name=caller_name, caller_number=caller_number)
+            WhatsAppIncomingCallEvent(
+                caller_name=caller_name,
+                caller_number=caller_number,
+                is_video=is_video,
+            )
         )
 
     async def simulate_remote_answer(self) -> None:

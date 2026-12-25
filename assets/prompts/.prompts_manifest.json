@@ -1,5 +1,7 @@
 {
+  "answering_video_call.wav": "Answering video call.",
   "call_failed.wav": "Sorry, that call could not be placed. Please hang up and try again.",
+  "connecting.wav": "Connecting.",
   "digits/0.wav": "zero",
   "digits/1.wav": "one",
   "digits/2.wav": "two",

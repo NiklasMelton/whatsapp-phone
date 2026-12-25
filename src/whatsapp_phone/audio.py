@@ -29,6 +29,8 @@ class VoicePrompt(StrEnum):
     INVALID_NUMBER = "invalid_number"
     EMERGENCY_NOT_SUPPORTED = "emergency_not_supported"
     READY = "ready"
+    CONNECTING = "connecting"
+    ANSWERING_VIDEO_CALL = "answering_video_call"
 
 
 PROMPT_FALLBACK_TEXT: dict[VoicePrompt, str] = {
@@ -51,6 +53,8 @@ PROMPT_FALLBACK_TEXT: dict[VoicePrompt, str] = {
         "Please hang up and use a mobile phone or standard landline."
     ),
     VoicePrompt.READY: "WhatsApp Phone is ready.",
+    VoicePrompt.CONNECTING: "Connecting.",
+    VoicePrompt.ANSWERING_VIDEO_CALL: "Answering video call.",
 }
 
 
@@ -172,6 +176,16 @@ class PipeWirePromptPlayer:
         self._active_proc = proc
         try:
             _, stderr = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.CancelledError:
+            self._cancelled = True
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            raise
         except TimeoutError:
             proc.kill()
             await proc.wait()
@@ -205,6 +219,12 @@ class PipeWirePromptPlayer:
         )
         try:
             wav_bytes, _ = await asyncio.wait_for(espeak.communicate(), timeout=15.0)
+        except asyncio.CancelledError:
+            self._cancelled = True
+            if espeak.returncode is None:
+                espeak.kill()
+                await espeak.wait()
+            raise
         except TimeoutError:
             espeak.kill()
             await espeak.wait()
@@ -222,6 +242,16 @@ class PipeWirePromptPlayer:
         self._active_proc = player
         try:
             await asyncio.wait_for(player.communicate(input=wav_bytes), timeout=30.0)
+        except asyncio.CancelledError:
+            self._cancelled = True
+            if player.returncode is None:
+                player.terminate()
+                try:
+                    await asyncio.wait_for(player.wait(), timeout=1.0)
+                except TimeoutError:
+                    player.kill()
+                    await player.wait()
+            raise
         except TimeoutError:
             player.kill()
             await player.wait()

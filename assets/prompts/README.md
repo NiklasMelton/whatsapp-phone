@@ -12,9 +12,10 @@ The bundled `.wav` clips are pre-generated offline using **Kokoro-82M**
 
 - **Sad / apologetic tone** (softer prosody & slower cadence): error prompts
   (`whatsapp_not_linked`, `number_not_on_whatsapp`, `no_internet`,
-  `call_failed`, `invalid_number`).
-- **Neutral tone** (clear, poised cadence): informational prompts (`ready`,
-  `wifi_setup_started`) and IP address digit clips (`digits/0`–`9`, `digits/dot`).
+  `call_failed`, `invalid_number`, `emergency_not_supported`).
+- **Neutral tone** (clear, poised cadence): informational & call-progress prompts
+  (`ready`, `wifi_setup_started`, `connecting`, `answering_video_call`) and IP
+  address digit clips (`digits/0`–`9`, `digits/dot`).
 
 Because the generated `.wav` files and `.prompts_manifest.json` are committed
 here, `install/install.sh` and GitHub Releases CI keep these neural prompts as-is

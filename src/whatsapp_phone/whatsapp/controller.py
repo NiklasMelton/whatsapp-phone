@@ -34,16 +34,17 @@ logger = logging.getLogger(__name__)
 _OBSERVER_JS = r"""
 (selectors) => {
   window.__wpSelectors = selectors;
-  if (window.__wpObserverVersion === 2) {
+  if (window.__wpObserverVersion === 3) {
     return;
   }
   if (window.__wpObserver && typeof window.__wpObserver.disconnect === 'function') {
     window.__wpObserver.disconnect();
   }
-  window.__wpObserverVersion = 2;
+  window.__wpObserverVersion = 3;
   window.__wpObserverInstalled = true;
 
   let lastIncomingKey = null;
+  let lastIncomingIsVideo = false;
   let lastCallActive = false;
   let endedTimer = null;
 
@@ -66,6 +67,24 @@ _OBSERVER_JS = r"""
     }
   };
 
+  const detectIncomingVideo = (cur, incomingEl) => {
+    if (queryFirst(cur.incoming_video_call_markers)) {
+      return true;
+    }
+    const container =
+      (incomingEl &&
+        typeof incomingEl.closest === 'function' &&
+        incomingEl.closest("[role='dialog'], [data-testid*='voip'], [data-testid*='call']")) ||
+      incomingEl;
+    if (!container) return false;
+    const label = (
+      (container.getAttribute && container.getAttribute('aria-label')) ||
+      container.innerText ||
+      ''
+    );
+    return /video\s+call/i.test(label);
+  };
+
   const inspect = () => {
     const cur = window.__wpSelectors || {};
     const incoming = queryFirst(cur.incoming_call_banner);
@@ -74,10 +93,12 @@ _OBSERVER_JS = r"""
       const nameEl = queryFirst(cur.incoming_caller_name);
       const rawName = nameEl && nameEl.textContent ? nameEl.textContent.trim() : '';
       const caller = rawName || 'WhatsApp Caller';
-      if (lastIncomingKey !== caller) {
+      const isVideo = detectIncomingVideo(cur, incoming);
+      if (lastIncomingKey !== caller || (isVideo && !lastIncomingIsVideo)) {
         lastIncomingKey = caller;
+        lastIncomingIsVideo = isVideo;
         if (typeof window.__wpCallEvent === 'function') {
-          window.__wpCallEvent({ type: 'incoming', caller_name: caller });
+          window.__wpCallEvent({ type: 'incoming', caller_name: caller, is_video: isVideo });
         }
       }
       return;
@@ -88,6 +109,7 @@ _OBSERVER_JS = r"""
       cancelEndedTimer();
       if (lastIncomingKey !== null) {
         lastIncomingKey = null;
+        lastIncomingIsVideo = false;
         lastCallActive = true;
         return;
       }
@@ -116,6 +138,7 @@ _OBSERVER_JS = r"""
             return;
           }
           lastIncomingKey = null;
+          lastIncomingIsVideo = false;
           lastCallActive = false;
           if (typeof window.__wpCallEvent === 'function') {
             window.__wpCallEvent({ type: 'ended', reason });
@@ -164,6 +187,8 @@ class PlaywrightWhatsAppController:
 
         self._running = False
         self._watchdog_task: asyncio.Task[None] | None = None
+        self._incoming_prep_task: asyncio.Task[None] | None = None
+        self._post_answer_cleanup_task: asyncio.Task[None] | None = None
         self._nav_lock = asyncio.Lock()
         self._call_action_depth: int = 0
         self._last_dial_click_ts: float = 0.0
@@ -207,11 +232,81 @@ class PlaywrightWhatsAppController:
 
     async def stop(self) -> None:
         self._running = False
+        self._cancel_background_call_tasks()
         if self._watchdog_task is not None:
             self._watchdog_task.cancel()
             await asyncio.gather(self._watchdog_task, return_exceptions=True)
             self._watchdog_task = None
         await self._disconnect_cdp()
+
+    def _cancel_background_call_tasks(self) -> None:
+        for attr in ("_incoming_prep_task", "_post_answer_cleanup_task"):
+            task: asyncio.Task[None] | None = getattr(self, attr)
+            if task is not None and not task.done():
+                task.cancel()
+            setattr(self, attr, None)
+
+    def _schedule_incoming_call_prep(self, *, is_video: bool) -> None:
+        """Pre-dismiss camera modals and turn camera off while the landline is ringing."""
+        if not self._running or self._page is None:
+            return
+        if self._incoming_prep_task is not None and not self._incoming_prep_task.done():
+            self._incoming_prep_task.cancel()
+        self._incoming_prep_task = asyncio.create_task(
+            self._prepare_incoming_call(is_video=is_video)
+        )
+
+    async def _prepare_incoming_call(self, *, is_video: bool) -> None:
+        accept_sels = self.selectors.call_controls.get("accept_call_button", ())
+        try:
+            for delay in (0.0, 0.25):
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                if (
+                    not self._running
+                    or self._page is None
+                    or self._call_action_depth > 0
+                    or self._nav_lock.locked()
+                ):
+                    return
+                if not await self._any_visible_fast(accept_sels):
+                    return
+                await self._dismiss_call_blocking_dialogs()
+                if is_video and await self._ensure_camera_off():
+                    await self._dismiss_call_blocking_dialogs()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("Incoming call pre-preparation skipped (%s)", exc)
+
+    def _schedule_post_answer_cleanup(self) -> None:
+        """Catch delayed 'Camera not found' modals after Accept without delaying answer return."""
+        if not self._running or self._page is None:
+            return
+        if self._post_answer_cleanup_task is not None and not self._post_answer_cleanup_task.done():
+            self._post_answer_cleanup_task.cancel()
+        self._post_answer_cleanup_task = asyncio.create_task(self._run_post_answer_cleanup())
+
+    async def _run_post_answer_cleanup(self) -> None:
+        active_sels = self.selectors.call_controls.get("active_call_markers", ())
+        try:
+            for delay in (0.35, 0.9):
+                await asyncio.sleep(delay)
+                if (
+                    not self._running
+                    or self._page is None
+                    or self._call_action_depth > 0
+                    or self._nav_lock.locked()
+                ):
+                    return
+                if not await self._any_visible_fast(active_sels):
+                    return
+                await self._dismiss_call_blocking_dialogs()
+                await self._ensure_camera_off()
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug("Post-answer cleanup skipped (%s)", exc)
 
     async def _watchdog_loop(self) -> None:
         """Maintains CDP connection, clicks 'Use Here', and tracks link state."""
@@ -294,10 +389,13 @@ class PlaywrightWhatsAppController:
             event_type = payload.get("type")
             if event_type == "incoming":
                 caller = str(payload.get("caller_name") or "WhatsApp Caller")
-                await self._emit(WhatsAppIncomingCallEvent(caller_name=caller))
+                is_video = bool(payload.get("is_video"))
+                self._schedule_incoming_call_prep(is_video=is_video)
+                await self._emit(WhatsAppIncomingCallEvent(caller_name=caller, is_video=is_video))
             elif event_type == "active":
                 await self._emit(WhatsAppCallConnectedEvent())
             elif event_type == "ended":
+                self._cancel_background_call_tasks()
                 reason = str(payload.get("reason") or "ended")
                 await self._emit(WhatsAppCallEndedEvent(reason=reason))
 
@@ -319,6 +417,9 @@ class PlaywrightWhatsAppController:
                 {
                     "incoming_call_banner": list(
                         self.selectors.call_controls.get("incoming_call_banner", ())
+                    ),
+                    "incoming_video_call_markers": list(
+                        self.selectors.call_controls.get("incoming_video_call_markers", ())
                     ),
                     "incoming_caller_name": list(
                         self.selectors.call_controls.get("incoming_caller_name", ())
@@ -682,7 +783,7 @@ class PlaywrightWhatsAppController:
             await self._page.keyboard.press("Escape")
 
     async def _try_fast_new_chat_dial(self, e164_phone: str) -> bool:
-        """Open a contact in the already-loaded SPA via New chat search (~1-2s)."""
+        """Open a contact in the already-loaded SPA via New chat search (~0.5-3s)."""
         if self._page is None:
             return False
 
@@ -692,6 +793,8 @@ class PlaywrightWhatsAppController:
         call_sels = list(self.selectors.chat_and_dial.get("voice_call_button", ()))
         if not search_sels or not new_chat_sels:
             return False
+
+        prev_title = await self._current_chat_header_title()
 
         # Instant DOM check whether New chat search box is already open
         search_input = await self._wait_any_visible_selector(tuple(search_sels), timeout_ms=0)
@@ -712,15 +815,21 @@ class PlaywrightWhatsAppController:
         await search_input.fill(e164_phone)
 
         selected_title = ""
+        match_kind = ""
         found_target = False
         no_results_since: float | None = None
+        ambiguous_since: float | None = None
+        single_candidate_title: str | None = None
+        single_candidate_since: float | None = None
         target_digits = _digits_only(e164_phone)
-        deadline = asyncio.get_running_loop().time() + 2.0
+        start_ts = asyncio.get_running_loop().time()
+        effective_deadline = start_ts + 2.2
+        max_search_deadline = start_ts + 4.5
 
-        while asyncio.get_running_loop().time() < deadline:
+        while asyncio.get_running_loop().time() < effective_deadline:
             try:
                 probe: dict[str, Any] = await self._page.evaluate(
-                    """({targetDigits}) => {
+                    """({targetDigits, searchSels}) => {
                         for (const prev of document.querySelectorAll('[data-wp-dial-target]')) {
                             prev.removeAttribute('data-wp-dial-target');
                         }
@@ -733,6 +842,28 @@ class PlaywrightWhatsAppController:
                             const r = el.getBoundingClientRect();
                             return r.width > 0 && r.height > 0 && r.left < 460 && r.top > 100;
                         };
+
+                        // Verify the search input actually contains our target digits so we
+                        // never match a stale pre-fill contact list.
+                        let inputDigits = "";
+                        for (const s of searchSels || []) {
+                            try {
+                                const inp = document.querySelector(s);
+                                if (isVis(inp)) {
+                                    const raw = (
+                                        typeof inp.value === "string"
+                                            ? inp.value
+                                            : (inp.textContent || "")
+                                    );
+                                    inputDigits = raw.replace(/\\D+/g, "");
+                                    break;
+                                }
+                            } catch (_) {}
+                        }
+                        if (targetDigits && inputDigits !== targetDigits) {
+                            return {status: "waiting"};
+                        }
+
                         const items = [...document.querySelectorAll("div[role=listitem]")]
                             .filter(inDrawer);
                         const staticRe =
@@ -762,7 +893,7 @@ class PlaywrightWhatsAppController:
                                 return /^looking (outside|for)/i.test(txt) && txt.length < 80;
                             });
                         if (searching) {
-                            return {status: "waiting"};
+                            return {status: "searching"};
                         }
 
                         // Detect explicit "No results found" state to bail out early
@@ -809,6 +940,7 @@ class PlaywrightWhatsAppController:
                             candidates.push({
                                 el: chatBtn || el,
                                 title: firstLine,
+                                normTitle: firstLine.toLowerCase(),
                                 digitMatch,
                             });
                         }
@@ -816,30 +948,67 @@ class PlaywrightWhatsAppController:
                         if (candidates.length === 0) {
                             return {status: noRes ? "no_results" : "waiting"};
                         }
-                        // Require an unambiguous positive digit match before clicking in fast path;
-                        // otherwise fall back to WhatsApp's authoritative /send?phone=... URL.
+
+                        // 1. Unambiguous digit match (e.g. unsaved number / "Not in your contacts")
                         const matched = candidates.filter(c => c.digitMatch);
-                        if (matched.length === 1) {
-                            matched[0].el.setAttribute("data-wp-dial-target", "1");
-                            return {status: "found", title: matched[0].title};
+                        if (matched.length > 0) {
+                            const uniqueMatched = new Set(matched.map(c => c.normTitle));
+                            if (uniqueMatched.size === 1) {
+                                matched[0].el.setAttribute("data-wp-dial-target", "1");
+                                return {status: "found", title: matched[0].title};
+                            }
+                            return {status: "ambiguous"};
                         }
-                        if (matched.length > 1) {
-                            return {status: "no_results"};
+
+                        // 2. Saved contact whose row displays name/about without phone digits:
+                        // safe when full E.164 search narrows drawer to exactly one unique contact.
+                        const uniqueTitles = new Set(candidates.map(c => c.normTitle));
+                        if (uniqueTitles.size === 1) {
+                            candidates[0].el.setAttribute("data-wp-dial-target", "1");
+                            return {status: "single_candidate", title: candidates[0].title};
                         }
-                        return {status: "waiting"};
+                        return {status: "ambiguous"};
                     }""",
-                    {"targetDigits": target_digits},
+                    {"targetDigits": target_digits, "searchSels": search_sels},
                 )
             except Exception:
                 break
 
+            now_ts = asyncio.get_running_loop().time()
             status = str(probe.get("status", "waiting"))
             if status == "found":
                 found_target = True
+                match_kind = "digits"
                 selected_title = str(probe.get("title", "")).strip()
                 break
-            if status == "no_results":
-                now_ts = asyncio.get_running_loop().time()
+            if status == "searching":
+                # Active WhatsApp server lookup for unsaved number: allow up to 4.5s
+                # instead of aborting into an 8-10s full SPA reload.
+                effective_deadline = max(effective_deadline, max_search_deadline)
+                no_results_since = None
+                ambiguous_since = None
+                single_candidate_title = None
+                single_candidate_since = None
+            elif status == "single_candidate":
+                cand_title = str(probe.get("title", "")).strip()
+                no_results_since = None
+                ambiguous_since = None
+                if cand_title and cand_title == single_candidate_title:
+                    if (
+                        single_candidate_since is not None
+                        and now_ts - single_candidate_since >= 0.18
+                    ):
+                        found_target = True
+                        match_kind = "single_candidate"
+                        selected_title = cand_title
+                        break
+                else:
+                    single_candidate_title = cand_title
+                    single_candidate_since = now_ts
+            elif status == "no_results":
+                single_candidate_title = None
+                single_candidate_since = None
+                ambiguous_since = None
                 if no_results_since is None:
                     no_results_since = now_ts
                 elif now_ts - no_results_since >= 0.35:
@@ -849,8 +1018,25 @@ class PlaywrightWhatsAppController:
                     )
                     await self._close_new_chat_drawer()
                     return False
+            elif status == "ambiguous":
+                single_candidate_title = None
+                single_candidate_since = None
+                no_results_since = None
+                if ambiguous_since is None:
+                    ambiguous_since = now_ts
+                elif now_ts - ambiguous_since >= 0.45:
+                    logger.info(
+                        "Fast New chat search returned multiple candidates for %s; "
+                        "falling back to URL dial",
+                        e164_phone,
+                    )
+                    await self._close_new_chat_drawer()
+                    return False
             else:
                 no_results_since = None
+                ambiguous_since = None
+                single_candidate_title = None
+                single_candidate_since = None
 
             await asyncio.sleep(0.04)
 
@@ -865,6 +1051,7 @@ class PlaywrightWhatsAppController:
         await self._page.locator("[data-wp-dial-target='1']").first.click(timeout=2000)
 
         # Single fast JS poll waiting for drawer close + header swap + Voice call button
+        tail7 = target_digits[-7:] if len(target_digits) >= 7 else ""
         swap_deadline = asyncio.get_running_loop().time() + 2.5
         while asyncio.get_running_loop().time() < swap_deadline:
             state: dict[str, Any] = await self._page.evaluate(
@@ -897,11 +1084,14 @@ class PlaywrightWhatsAppController:
                 }""",
                 {"searchSels": search_sels, "headerSels": header_sels, "callSels": call_sels},
             )
-            cur_title = str(state.get("title", ""))
+            cur_title = str(state.get("title", "")).strip()
+            cur_digits = _digits_only(cur_title)
             call_sel = state.get("callSel")
             title_matches = bool(cur_title) and (
-                (bool(selected_title) and cur_title == selected_title)
-                or _digits_only(cur_title) == target_digits
+                (bool(selected_title) and cur_title.lower() == selected_title.lower())
+                or (bool(cur_digits) and cur_digits == target_digits)
+                or (bool(tail7) and cur_digits.endswith(tail7))
+                or (match_kind == "digits" and cur_title != prev_title)
             )
             if not state.get("drawerOpen") and title_matches and call_sel:
                 self._clear_selector_warning("voice_call_button")
@@ -1134,6 +1324,7 @@ class PlaywrightWhatsAppController:
         if self._page is None:
             return False
 
+        self._cancel_background_call_tasks()
         self._call_action_depth += 1
         try:
             accept_sels = self.selectors.call_controls.get("accept_call_button", ())
@@ -1145,49 +1336,59 @@ class PlaywrightWhatsAppController:
 
             while asyncio.get_running_loop().time() < deadline:
                 if await self._dismiss_call_blocking_dialogs():
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.04)
 
-                accept_vis = await self._any_visible_fast(accept_sels)
+                accept_btn = await self._wait_any_visible_selector(accept_sels, timeout_ms=0)
                 end_vis = await self._any_visible_fast(end_sels)
                 if end_vis:
                     await self._ensure_camera_off()
                     await self._dismiss_call_blocking_dialogs()
+                    self._schedule_post_answer_cleanup()
                     logger.info("WhatsApp answer_incoming_call -> True (end_call_visible)")
                     return True
 
-                if not accept_vis:
+                if accept_btn is None:
                     if clicked_once or await self._any_visible_fast(active_sels):
                         await self._ensure_camera_off()
                         await self._dismiss_call_blocking_dialogs()
+                        self._schedule_post_answer_cleanup()
                         logger.info("WhatsApp answer_incoming_call -> True (accept_cleared)")
                         return True
                     logger.info("WhatsApp answer_incoming_call -> False (no Accept button visible)")
                     return False
 
                 # Guarantee incoming video calls answer with video off
-                await self._ensure_camera_off()
-                if await self._dismiss_call_blocking_dialogs():
-                    await asyncio.sleep(0.08)
-
-                if await self._click_clean(
-                    accept_sels, visible_timeout_ms=200, click_timeout_ms=900
+                if (
+                    await self._ensure_camera_off()
+                    and await self._dismiss_call_blocking_dialogs()
                 ):
+                    await asyncio.sleep(0.04)
+
+                try:
+                    await accept_btn.click(timeout=350)
+                    click_ok = True
+                except Exception as exc:
+                    logger.warning("Clean Accept button click failed (%s)", exc)
+                    click_ok = False
+
+                if click_ok:
                     clicked_once = True
-                    settle_deadline = min(deadline, asyncio.get_running_loop().time() + 1.2)
+                    settle_deadline = min(deadline, asyncio.get_running_loop().time() + 0.8)
                     while asyncio.get_running_loop().time() < settle_deadline:
                         if await self._dismiss_call_blocking_dialogs():
-                            await asyncio.sleep(0.08)
+                            await asyncio.sleep(0.04)
                             break
                         accept_gone = not await self._any_visible_fast(accept_sels)
                         end_now = await self._any_visible_fast(end_sels)
                         if accept_gone or end_now:
                             await self._ensure_camera_off()
                             await self._dismiss_call_blocking_dialogs()
+                            self._schedule_post_answer_cleanup()
                             logger.info("WhatsApp answer_incoming_call -> True")
                             return True
-                        await asyncio.sleep(0.05)
+                        await asyncio.sleep(0.03)
                 else:
-                    await asyncio.sleep(0.08)
+                    await asyncio.sleep(0.04)
 
             if clicked_once and (
                 not await self._any_visible_fast(accept_sels)
@@ -1195,6 +1396,7 @@ class PlaywrightWhatsAppController:
             ):
                 await self._ensure_camera_off()
                 await self._dismiss_call_blocking_dialogs()
+                self._schedule_post_answer_cleanup()
                 logger.info("WhatsApp answer_incoming_call -> True (post_loop)")
                 return True
 
@@ -1207,6 +1409,7 @@ class PlaywrightWhatsAppController:
         if self._page is None:
             return False
 
+        self._cancel_background_call_tasks()
         self._call_action_depth += 1
         try:
             decline_sels = self.selectors.call_controls.get("decline_call_button", ())
@@ -1245,6 +1448,7 @@ class PlaywrightWhatsAppController:
         if self._page is None:
             return False
 
+        self._cancel_background_call_tasks()
         self._call_action_depth += 1
         try:
             end_sels = self.selectors.call_controls.get("end_call_button", ())

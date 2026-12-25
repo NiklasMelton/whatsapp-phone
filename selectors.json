@@ -106,6 +106,12 @@
       "div[aria-label*='Incoming video call']",
       "div[aria-label*='Incoming call']"
     ],
+    "incoming_video_call_markers": [
+      "[data-testid='voip-container-incoming-video-call']",
+      "div[aria-label*='Incoming video call']",
+      "button[data-testid='camera-turn-off']",
+      "button[aria-label*='Turn camera off']"
+    ],
     "incoming_caller_name": [
       "[data-testid='voip-call-participant-info-name']",
       "[data-testid='incoming-call-banner'] span[dir='auto']",

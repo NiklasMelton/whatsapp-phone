@@ -70,6 +70,7 @@ class CallSnapshot:
     last_dialed_number: str | None = None
     last_dialed_name: str | None = None
     muted: bool = False
+    is_video: bool = False
 
     @property
     def busy_for_update(self) -> bool:
@@ -96,6 +97,9 @@ class CallOrchestrator:
         network_provider: NetworkProvider | None = None,
         network_refresh_provider: NetworkRefreshProvider | None = None,
         on_wifi_setup_requested: WiFiSetupTrigger | None = None,
+        connecting_prompt_delay_sec: float = 1.0,
+        video_answer_prompt_delay_sec: float = 0.15,
+        voice_answer_prompt_delay_sec: float = 1.2,
     ) -> None:
         self.config = config
         self.speed_dial = speed_dial
@@ -107,14 +111,20 @@ class CallOrchestrator:
         )
         self._network_refresh_provider = network_refresh_provider
         self._on_wifi_setup_requested = on_wifi_setup_requested
+        self._connecting_prompt_delay_sec = max(0.0, connecting_prompt_delay_sec)
+        self._video_answer_prompt_delay_sec = max(0.0, video_answer_prompt_delay_sec)
+        self._voice_answer_prompt_delay_sec = max(0.0, voice_answer_prompt_delay_sec)
 
         self._state = CallState.IDLE
         self._peer_name: str | None = None
         self._peer_number: str | None = None
+        self._peer_is_video: bool = False
         self._last_dialed: DialResolution | None = None
         self._muted: bool = False
         self._generation: int = 0
         self._lock = asyncio.Lock()
+        self._transient_prompt_task: asyncio.Task[None] | None = None
+        self._transient_prompt_playing: bool = False
 
         self.ata.set_event_callback(self.handle_ata_event)
         self.whatsapp.set_event_callback(self.handle_whatsapp_event)
@@ -127,6 +137,7 @@ class CallOrchestrator:
             last_dialed_number=self._last_dialed.e164 if self._last_dialed else None,
             last_dialed_name=self._last_dialed.display_name if self._last_dialed else None,
             muted=self._muted,
+            is_video=self._peer_is_video,
         )
 
     @property
@@ -231,6 +242,13 @@ class CallOrchestrator:
         dial_task = asyncio.create_task(self.whatsapp.place_voice_call(resolution.e164))
         try:
             await self.ata.notify_outgoing_dialing(resolution.e164)
+            if not dial_task.done():
+                self._start_transient_prompt(
+                    expected_gen=my_gen,
+                    prompt=VoicePrompt.CONNECTING,
+                    delay_sec=self._connecting_prompt_delay_sec,
+                    expected_states={CallState.OUTGOING_DIALING},
+                )
             result = await dial_task
         except Exception:
             if not dial_task.done():
@@ -240,49 +258,59 @@ class CallOrchestrator:
             logger.exception("Unexpected error placing WhatsApp call to %s", resolution.e164)
             result = CallAttemptResult.FAILED
 
+        need_cancel_all_prompt = False
+        need_cancel_pending_prompt = False
+        fail_prompt: VoicePrompt | None = None
         async with self._lock:
             # Guard against user hanging up while WhatsApp Web was navigating
             if my_gen != self._generation:
                 logger.info("Call generation %d superseded during dial; aborting", my_gen)
                 if result in {CallAttemptResult.RINGING, CallAttemptResult.CONNECTED}:
                     await self.whatsapp.end_call()
-                return
+                need_cancel_all_prompt = True
+            elif self._state == CallState.IN_CALL:
+                # MutationObserver may already have advanced state to IN_CALL while
+                # place_voice_call() was returning after clicking Voice call.
+                need_cancel_all_prompt = True
+            elif self._state != CallState.OUTGOING_DIALING:
+                need_cancel_all_prompt = True
+            else:
+                elapsed = asyncio.get_running_loop().time() - t0
+                if result == CallAttemptResult.RINGING:
+                    self._state = CallState.OUTGOING_RINGING
+                    logger.info(
+                        "Outgoing call to %s reached alerting in %.2fs", resolution.e164, elapsed
+                    )
+                    await self.ata.notify_outgoing_alerting(resolution.e164)
+                    # Cancel delayed "Connecting" if not yet started; let an already-speaking
+                    # ~0.7s clip finish cleanly rather than chopping mid-syllable.
+                    need_cancel_pending_prompt = True
+                elif result == CallAttemptResult.CONNECTED:
+                    self._state = CallState.IN_CALL
+                    logger.info(
+                        "Outgoing call to %s connected in %.2fs", resolution.e164, elapsed
+                    )
+                    await self.ata.notify_call_active(resolution.e164, incoming=False)
+                    need_cancel_all_prompt = True
+                else:
+                    # Dial failed -> answer SIP dialog and play friendly offline prompt
+                    self._state = CallState.PLAYING_PROMPT
+                    prompt_map = {
+                        CallAttemptResult.NOT_ON_WHATSAPP: VoicePrompt.NUMBER_NOT_ON_WHATSAPP,
+                        CallAttemptResult.NOT_LINKED: VoicePrompt.WHATSAPP_NOT_LINKED,
+                        CallAttemptResult.FAILED: VoicePrompt.CALL_FAILED,
+                    }
+                    fail_prompt = prompt_map[result]
+                    need_cancel_all_prompt = True
 
-            # MutationObserver may already have advanced state to IN_CALL while
-            # place_voice_call() was returning after clicking Voice call.
-            if self._state == CallState.IN_CALL:
-                return
+        if need_cancel_all_prompt:
+            await self._cancel_transient_prompt(cancel_if_playing=True)
+        elif need_cancel_pending_prompt:
+            await self._cancel_transient_prompt(cancel_if_playing=False)
 
-            if self._state != CallState.OUTGOING_DIALING:
-                return
-
-            elapsed = asyncio.get_running_loop().time() - t0
-            if result == CallAttemptResult.RINGING:
-                self._state = CallState.OUTGOING_RINGING
-                logger.info(
-                    "Outgoing call to %s reached alerting in %.2fs", resolution.e164, elapsed
-                )
-                await self.ata.notify_outgoing_alerting(resolution.e164)
-                return
-
-            if result == CallAttemptResult.CONNECTED:
-                self._state = CallState.IN_CALL
-                logger.info(
-                    "Outgoing call to %s connected in %.2fs", resolution.e164, elapsed
-                )
-                await self.ata.notify_call_active(resolution.e164, incoming=False)
-                return
-
-            # Dial failed -> answer SIP dialog and play friendly offline prompt before hangup
-            self._state = CallState.PLAYING_PROMPT
-
-        prompt_map = {
-            CallAttemptResult.NOT_ON_WHATSAPP: VoicePrompt.NUMBER_NOT_ON_WHATSAPP,
-            CallAttemptResult.NOT_LINKED: VoicePrompt.WHATSAPP_NOT_LINKED,
-            CallAttemptResult.FAILED: VoicePrompt.CALL_FAILED,
-        }
-        await self.ata.open_audio_for_prompt()
-        await self._finish_prompt_and_end(my_gen, prompt_map[result])
+        if fail_prompt is not None:
+            await self.ata.open_audio_for_prompt()
+            await self._finish_prompt_and_end(my_gen, fail_prompt)
 
     async def _on_handset_answer(self) -> None:
         async with self._lock:
@@ -291,11 +319,30 @@ class CallOrchestrator:
                 return
             my_gen = self._generation
             peer_number = self._peer_number or ""
+            is_video = self._peer_is_video
 
-        logger.info("Handset off-hook during incoming call; answering WhatsApp")
+        logger.info(
+            "Handset off-hook during incoming %s call; answering WhatsApp",
+            "video" if is_video else "voice",
+        )
         await self.ata.stop_ringing()
+        answer_task = asyncio.create_task(self.whatsapp.answer_incoming_call())
+        if is_video:
+            self._start_transient_prompt(
+                expected_gen=my_gen,
+                prompt=VoicePrompt.ANSWERING_VIDEO_CALL,
+                delay_sec=self._video_answer_prompt_delay_sec,
+                expected_states={CallState.INCOMING_RINGING, CallState.IN_CALL},
+            )
+        elif not answer_task.done():
+            self._start_transient_prompt(
+                expected_gen=my_gen,
+                prompt=VoicePrompt.CONNECTING,
+                delay_sec=self._voice_answer_prompt_delay_sec,
+                expected_states={CallState.INCOMING_RINGING},
+            )
         try:
-            answered = await self.whatsapp.answer_incoming_call()
+            answered = await answer_task
         except Exception:
             logger.exception("Error answering incoming WhatsApp call")
             answered = False
@@ -314,15 +361,19 @@ class CallOrchestrator:
                 failed_answer = True
 
         if superseded_answered:
+            await self._cancel_transient_prompt(cancel_if_playing=True)
             logger.info(
                 "Incoming call generation %d superseded during answer; ending call", my_gen
             )
             with contextlib.suppress(Exception):
                 await self.whatsapp.end_call()
         elif failed_answer:
+            await self._cancel_transient_prompt(cancel_if_playing=True)
             with contextlib.suppress(Exception):
                 await self.whatsapp.decline_incoming_call()
             await self.ata.notify_call_ended()
+        elif not is_video:
+            await self._cancel_transient_prompt(cancel_if_playing=False)
 
     async def _on_handset_hangup(self) -> None:
         async with self._lock:
@@ -331,6 +382,7 @@ class CallOrchestrator:
             my_gen = self._generation
             self._reset_to_idle_locked()
 
+        await self._cancel_transient_prompt(cancel_if_playing=True)
         if prev_state == CallState.PLAYING_PROMPT:
             await self.prompts.cancel_playback()
         if prev_state != CallState.IDLE:
@@ -359,6 +411,11 @@ class CallOrchestrator:
             )
             return
         async with self._lock:
+            if self._state == CallState.INCOMING_RINGING:
+                if event.is_video and not self._peer_is_video:
+                    self._peer_is_video = True
+                    logger.info("Upgraded incoming call from %s to video call", self._peer_name)
+                return
             if self._state != CallState.IDLE:
                 logger.info(
                     "Ignoring incoming WhatsApp call from %s while busy (%s)",
@@ -380,10 +437,12 @@ class CallOrchestrator:
                     caller_name = known
             self._peer_number = caller_number
             self._peer_name = caller_name or caller_number or "WhatsApp Caller"
+            self._peer_is_video = event.is_video
             self._muted = False
 
         logger.info(
-            "Incoming WhatsApp call from %s (%s); ringing landline phone via HT801 v2",
+            "Incoming WhatsApp %s call from %s (%s); ringing landline phone via HT801 v2",
+            "video" if event.is_video else "voice",
             self._peer_name,
             self._peer_number,
         )
@@ -396,6 +455,7 @@ class CallOrchestrator:
             self._state = CallState.IN_CALL
             peer_number = self._peer_number or ""
 
+        await self._cancel_transient_prompt(cancel_if_playing=True)
         await self.ata.notify_call_active(peer_number, incoming=False)
 
     async def _on_whatsapp_ended(self, reason: str) -> None:
@@ -411,6 +471,7 @@ class CallOrchestrator:
             self._generation += 1
             self._reset_to_idle_locked()
 
+        await self._cancel_transient_prompt(cancel_if_playing=True)
         await self.ata.notify_call_ended()
 
     async def _play_offline_prompt(self, prompt: VoicePrompt) -> None:
@@ -421,6 +482,7 @@ class CallOrchestrator:
             my_gen = self._generation
             self._state = CallState.PLAYING_PROMPT
 
+        await self._cancel_transient_prompt(cancel_if_playing=True)
         await self.ata.open_audio_for_prompt()
         await self._finish_prompt_and_end(my_gen, prompt)
 
@@ -490,8 +552,60 @@ class CallOrchestrator:
         prompt = VoicePrompt.WIFI_SETUP_STARTED if ap_ok else VoicePrompt.CALL_FAILED
         await self._finish_prompt_and_end(my_gen, prompt)
 
+    def _start_transient_prompt(
+        self,
+        *,
+        expected_gen: int,
+        prompt: VoicePrompt,
+        delay_sec: float,
+        expected_states: set[CallState],
+    ) -> None:
+        prev = self._transient_prompt_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+        self._transient_prompt_playing = False
+
+        async def _runner() -> None:
+            try:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                async with self._lock:
+                    if expected_gen != self._generation or self._state not in expected_states:
+                        return
+                    self._transient_prompt_playing = True
+                logger.info("Playing transient call progress prompt: %s", prompt.value)
+                await self.prompts.play_prompt(prompt)
+            except asyncio.CancelledError:
+                return
+            except Exception:
+                logger.exception("Transient prompt %s failed", prompt.value)
+            finally:
+                self._transient_prompt_playing = False
+                if self._transient_prompt_task is asyncio.current_task():
+                    self._transient_prompt_task = None
+
+        self._transient_prompt_task = asyncio.create_task(_runner())
+
+    async def _cancel_transient_prompt(self, *, cancel_if_playing: bool) -> None:
+        task = self._transient_prompt_task
+        if task is None:
+            return
+        if not cancel_if_playing and self._transient_prompt_playing:
+            return
+        was_playing = self._transient_prompt_playing
+        self._transient_prompt_task = None
+        self._transient_prompt_playing = False
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+        if was_playing:
+            with contextlib.suppress(Exception):
+                await self.prompts.cancel_playback()
+
     def _reset_to_idle_locked(self) -> None:
         self._state = CallState.IDLE
         self._peer_name = None
         self._peer_number = None
+        self._peer_is_video = False
         self._muted = False

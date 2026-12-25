@@ -79,9 +79,26 @@ def test_selectors_json_loads_and_formats_send_url() -> None:
         bundle.call_controls["incoming_call_banner"]
     )
     assert bundle.call_controls["camera_off_button"]
+    assert bundle.call_controls["incoming_video_call_markers"]
     assert "[data-testid='voip-container-video-call']" in (
         bundle.call_controls["active_call_markers"]
     )
+
+
+def test_bundled_voice_prompts_have_valid_audio_frames() -> None:
+    import wave
+
+    from whatsapp_phone.audio import VoicePrompt
+
+    prompts_dir = Path(__file__).resolve().parents[1] / "assets" / "prompts"
+    for prompt in VoicePrompt:
+        wav_path = prompts_dir / f"{prompt.value}.wav"
+        assert wav_path.is_file(), f"Missing bundled prompt WAV: {wav_path.name}"
+        with wave.open(str(wav_path), "rb") as wf:
+            assert wf.getnchannels() == 1
+            assert wf.getsampwidth() == 2
+            assert wf.getframerate() == 16000
+            assert wf.getnframes() > 0, f"Prompt WAV has zero audio frames: {wav_path.name}"
 
 
 def test_version_file_readable() -> None:

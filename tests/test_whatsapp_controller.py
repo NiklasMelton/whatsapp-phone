@@ -231,3 +231,205 @@ def test_decline_and_end_call_dismiss_blocking_dialog_and_fallback_to_decline() 
         assert page3.clicks == ["button[aria-label='End call']"]
 
     asyncio.run(_run())
+
+
+def test_incoming_video_call_prep_clears_camera_modal_while_ringing() -> None:
+    async def _run() -> None:
+        page = _FakeWhatsAppPage(
+            visible={
+                "button[data-testid='camera-turn-off']",
+                "button[aria-label='Accept']",
+                "button[aria-label='Decline']",
+            },
+            camera_dialog_open=True,
+        )
+        ctrl = _make_controller(page)
+        ctrl._running = True
+
+        await ctrl._prepare_incoming_call(is_video=True)
+        assert page.dialogs_dismissed == 1
+        assert page.clicks == ["button[data-testid='camera-turn-off']"]
+        assert "button[aria-label='Accept']" in page.visible
+
+        # Subsequent answer needs zero modal dismissals or camera-off clicks
+        ok = await ctrl.answer_incoming_call()
+        assert ok is True
+        assert page.dialogs_dismissed == 1
+        assert page.clicks == [
+            "button[data-testid='camera-turn-off']",
+            "button[aria-label='Accept']",
+        ]
+        ctrl._cancel_background_call_tasks()
+
+    asyncio.run(_run())
+
+
+class _FakeNewChatLocator:
+    def __init__(self, page: _FakeNewChatPage, selector: str) -> None:
+        self._page = page
+        self._selector = selector
+
+    @property
+    def first(self) -> _FakeNewChatLocator:
+        return self
+
+    async def fill(self, value: str) -> None:
+        self._page.search_value = value
+
+    async def click(self, *, timeout: int = 3000) -> None:
+        self._page.clicks.append(self._selector)
+        if self._selector == "[data-wp-dial-target='1']":
+            self._page.drawer_open = False
+            self._page.header_title = self._page.opened_header_title
+            self._page.voice_call_visible = True
+
+
+class _FakeNewChatPage:
+    def __init__(
+        self,
+        *,
+        probes: list[dict[str, Any]],
+        opened_header_title: str = "Mom",
+    ) -> None:
+        self._probes = list(probes)
+        self.opened_header_title = opened_header_title
+        self.search_value = ""
+        self.drawer_open = True
+        self.header_title = "Old Chat"
+        self.voice_call_visible = False
+        self.clicks: list[str] = []
+        self.pressed_keys: list[str] = []
+        self.keyboard = _FakeKeyboard(self)  # type: ignore[arg-type]
+
+    def locator(self, selector: str) -> _FakeNewChatLocator:
+        return _FakeNewChatLocator(self, selector)
+
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        # 1. _current_chat_header_title() or _wait_any_visible_selector()
+        if isinstance(arg, list):
+            if any("header" in s for s in arg):
+                return self.header_title
+            if any("Search name" in s for s in arg):
+                return {"matched": arg[0], "unsupported": False} if self.drawer_open else {
+                    "matched": None,
+                    "unsupported": False,
+                }
+            return {"matched": None, "unsupported": False}
+
+        # 2. Search probe inside _try_fast_new_chat_dial()
+        if isinstance(arg, dict) and "targetDigits" in arg:
+            if len(self._probes) > 1:
+                return self._probes.pop(0)
+            return self._probes[0]
+
+        # 3. Header swap / call-ready poll
+        if isinstance(arg, dict) and "callSels" in arg:
+            return {
+                "drawerOpen": self.drawer_open,
+                "title": self.header_title,
+                "callSel": arg["callSels"][0] if self.voice_call_visible else None,
+            }
+        return None
+
+
+def test_fast_new_chat_dial_matches_saved_contact_without_phone_digits(
+    monkeypatch: Any,
+) -> None:
+    async def _run() -> None:
+        page = _FakeNewChatPage(
+            probes=[
+                {"status": "single_candidate", "title": "Mom"},
+                {"status": "single_candidate", "title": "Mom"},
+            ],
+            opened_header_title="Mom",
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+
+        real_sleep = asyncio.sleep
+        ticks = [0.0]
+
+        class _StepLoop:
+            def time(self) -> float:
+                ticks[0] += 0.12
+                return ticks[0]
+
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: _StepLoop())
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
+
+        ok = await ctrl._try_fast_new_chat_dial("+353871112222")
+        assert ok is True
+        assert page.clicks[0] == "[data-wp-dial-target='1']"
+        assert "Voice call" in page.clicks[1]
+        assert ctrl._active_chat_phone == "+353871112222"
+        assert ctrl._active_chat_title == "Mom"
+
+    asyncio.run(_run())
+
+
+def test_fast_new_chat_dial_waits_for_unsaved_server_search_beyond_base_deadline(
+    monkeypatch: Any,
+) -> None:
+    async def _run() -> None:
+        page = _FakeNewChatPage(
+            probes=[
+                {"status": "searching"},
+                {"status": "searching"},
+                {"status": "searching"},
+                {"status": "found", "title": "+1 555 123 4567"},
+            ],
+            opened_header_title="~Alex",
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+
+        real_sleep = asyncio.sleep
+        ticks = [0.0]
+
+        class _SlowSearchLoop:
+            def time(self) -> float:
+                # time() is called twice per iteration -> ~1.0s/iter so "found" arrives at ~3.5s
+                # (> 2.2s base deadline, < 4.5s extended searching deadline).
+                ticks[0] += 0.5
+                return ticks[0]
+
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: _SlowSearchLoop())
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
+
+        ok = await ctrl._try_fast_new_chat_dial("+15551234567")
+        assert ok is True
+        assert page.clicks[0] == "[data-wp-dial-target='1']"
+        assert "Voice call" in page.clicks[1]
+        assert ctrl._active_chat_title == "~Alex"
+
+    asyncio.run(_run())
+
+
+def test_fast_new_chat_dial_bails_early_on_ambiguous_candidates(monkeypatch: Any) -> None:
+    async def _run() -> None:
+        page = _FakeNewChatPage(
+            probes=[{"status": "ambiguous"}],
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+
+        real_sleep = asyncio.sleep
+        ticks = [0.0]
+
+        class _StepLoop:
+            def time(self) -> float:
+                ticks[0] += 0.25
+                return ticks[0]
+
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: _StepLoop())
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
+
+        ok = await ctrl._try_fast_new_chat_dial("+353871112222")
+        assert ok is False
+        assert page.clicks == []
+        assert "Escape" in page.pressed_keys
+
+    asyncio.run(_run())

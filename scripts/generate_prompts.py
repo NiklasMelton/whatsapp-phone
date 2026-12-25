@@ -46,6 +46,8 @@ PROMPTS: dict[str, str] = {
         "Please hang up and use a mobile phone or standard landline."
     ),
     "ready": "WhatsApp Phone is connected and ready.",
+    "connecting": "Connecting.",
+    "answering_video_call": "Answering video call.",
 }
 
 # Error prompts use a softer, apologetic ("sad") tone; informational prompts
@@ -59,6 +61,8 @@ PROMPT_TONES: dict[str, str] = {
     "emergency_not_supported": "sad",
     "wifi_setup_started": "neutral",
     "ready": "neutral",
+    "connecting": "neutral",
+    "answering_video_call": "neutral",
 }
 
 DIGITS: dict[str, str] = {
@@ -231,6 +235,19 @@ def _postprocess_for_telephony(
     return bytes(pcm.tobytes())
 
 
+def _wav_has_audio(path: Path, *, strict: bool = False) -> bool:
+    """Return True if `path` is non-empty and not a zero-frame WAV header."""
+    if not path.is_file() or path.stat().st_size == 0:
+        return False
+    try:
+        with wave.open(str(path), "rb") as wf:
+            return wf.getnframes() > 0
+    except wave.Error:
+        return not strict
+    except OSError:
+        return False
+
+
 def _write_pcm16_wav(out_path: Path, pcm_bytes: bytes, sample_rate: int = TARGET_SAMPLE_RATE) -> None:
     out_path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(out_path), "wb") as wf:
@@ -287,11 +304,13 @@ def _synthesize_kokoro(
     engine = _get_kokoro_engine(*found)
     style = _build_kokoro_style(engine, voice, tone)
 
-    if is_digit:
-        # Synthesize single-word digits after a full carrier sentence so Kokoro's
+    is_short_single_word = is_digit or len(text.strip().rstrip(".!?").split()) == 1
+    if is_short_single_word:
+        # Synthesize single-word clips after a full carrier sentence so Kokoro's
         # encoder never hits its short-utterance frame-0 onset artifact.
+        word = text.strip().rstrip(".!?")
         samples, sr = engine.create(
-            f"The phone is ready now. {text.capitalize()}.",
+            f"The phone is ready now. {word.capitalize()}.",
             voice=style,
             speed=0.95,
             lang=lang,
@@ -381,6 +400,12 @@ def synthesize_wav(
                 ],
                 check=True,
             )
+            if not _wav_has_audio(out_path, strict=True):
+                out_path.unlink(missing_ok=True)
+                raise RuntimeError(
+                    f"macOS 'say' produced empty audio for {out_path.name} "
+                    "(SpeechSynthesis daemon unavailable)"
+                )
         finally:
             aiff_path.unlink(missing_ok=True)
     elif backend in ("auto", "espeak") and shutil.which("espeak-ng"):
@@ -476,8 +501,7 @@ def generate_all_prompts(
         if (
             not force
             and previous.get(rel_path) == text
-            and out_path.is_file()
-            and out_path.stat().st_size > 0
+            and _wav_has_audio(out_path)
         ):
             skipped += 1
         else:
