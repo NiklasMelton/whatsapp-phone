@@ -39,16 +39,22 @@ def build_effective_dial_plan(
     cc_digits = "".join(ch for ch in default_country_code if ch.isdigit()) or "353"
 
     if smart_us_uk_ie_dialing and cc_digits in {"1", "44", "353"}:
-        # Unified US (+1) / UK (+44) / Ireland (+353) instant dialing without country/exit codes:
+        # Unified US (+1) / UK (+44) / Ireland (+353) instant dialing:
         # - Emergency numbers (911 / 112 / 999) -> 0s (triggers immediate warning prompt)
-        # - US/CA 10-digit ([2-9]xxxxxxxxx) & 11-digit (1[2-9]xxxxxxxxx) -> 0s
-        # - Irish mobiles 10-digit (08[35679]xxxxxxx) -> 0s
-        # - UK mobiles (07xxxxxxxxx) & 11-digit landlines (02/03/01[2-9]) -> 0s
-        # - Irish landlines (01/02x/04x-09x, 8-10d), UK 011x, international (00/011), speed dial
-        #   wait for P85 (4s) via 011x+ / 0[1-79]x+ / 00x+ / x+.
+        # - US/CA 10-digit (excluding 353 & 44 prefixes so bare IE/UK country codes never
+        #   truncate at 10 digits) & 11-digit (1[2-9]xxxxxxxxx) -> 0s
+        # - Irish mobiles with 353 / 3530 / 08 -> 0s (12d / 13d / 10d)
+        # - UK mobiles with 447 / 4407 / 07 & 11-digit UK landlines (02/03/01[2-9]) -> 0s
+        # - Irish landlines (01/02x/04x-09x, 353x+), 9-digit bare Irish mobiles (8[35679]...),
+        #   UK 44x+ / 011x, US 44x 10-digit, international (00/011), and speed dials wait for
+        #   P85 (4s) or '#' via 353x+ / 44x+ / 011x+ / 0[1-79]x+ / 00x+ / x+.
         return (
-            "{ 911 | 112 | 999 | [2-9]xxxxxxxxx | 1[2-9]xxxxxxxxx | 08[35679]xxxxxxx "
-            "| 07xxxxxxxxx | 02xxxxxxxxx | 03xxxxxxxxx | 01[2-9]xxxxxxxx "
+            "{ 911 | 112 | 999 "
+            "| [256789]xxxxxxxxx | 3[012346789]xxxxxxxx | 35[012456789]xxxxxxx "
+            "| 4[012356789]xxxxxxxx | 1[2-9]xxxxxxxxx "
+            "| 3538[35679]xxxxxxx | 35308[35679]xxxxxxx | 353x+ "
+            "| 447xxxxxxxxx | 4407xxxxxxxxx | 44x+ "
+            "| 08[35679]xxxxxxx | 07xxxxxxxxx | 02xxxxxxxxx | 03xxxxxxxxx | 01[2-9]xxxxxxxx "
             "| 011x+ | 0[1-79]x+ | 00x+ | *0 | **999 | x+ }"
         )
 
@@ -61,12 +67,19 @@ def build_effective_dial_plan(
             "| 011x+ | 00x+ | *0 | **999 | x+ }"
         )
     if cc_digits == "353":
-        # Ireland (+353): 10-digit Irish mobiles (083/085/086/087/089) & service codes send
-        # immediately (0s); landlines, international (00), & speed dials wait for P85 or '#'.
-        return "{ 911 | 112 | 999 | 08[35679]xxxxxxx | 0[1-79]x+ | 00x+ | *0 | **999 | x+ }"
+        # Ireland (+353): 10-digit Irish mobiles (083/085/086/087/089), bare 353 mobiles, &
+        # service codes send immediately (0s); landlines, international (00), & speed dials
+        # wait for P85 or '#'.
+        return (
+            "{ 911 | 112 | 999 | 08[35679]xxxxxxx | 3538[35679]xxxxxxx | 35308[35679]xxxxxxx "
+            "| 353x+ | 0[1-79]x+ | 00x+ | *0 | **999 | x+ }"
+        )
     if cc_digits == "44":
-        # UK (+44): 11-digit mobiles (07...) & service codes send immediately (0s).
-        return "{ 911 | 112 | 999 | 07xxxxxxxxx | 0[12389]x+ | 00x+ | *0 | **999 | x+ }"
+        # UK (+44): 11-digit mobiles (07...), bare 447 mobiles, & service codes send immediately.
+        return (
+            "{ 911 | 112 | 999 | 07xxxxxxxxx | 447xxxxxxxxx | 4407xxxxxxxxx "
+            "| 44x+ | 0[12389]x+ | 00x+ | *0 | **999 | x+ }"
+        )
     return "{ 911 | 112 | 999 | *0 | **999 | x+ | *x+ | **x+ | *xx*x+ }"
 
 

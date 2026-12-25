@@ -121,9 +121,11 @@ def normalize_phone_number(
       - Leading '00' international exit code: "0044 7911 123456" -> "+447911123456"
       - Leading '011' when default country code is +1 (or smart_us_uk_ie is enabled)
       - When ``smart_us_uk_ie=True``, also distinguishes US (+1), UK (+44), and Ireland (+353)
-        local formats without needing country or exit codes:
-          * US/CA: 10 digits starting 2-9 or 11 digits starting 1[2-9] -> +1...
-          * Ireland mobile: 10 digits starting 08[35679] -> +353...
+        local & bare-country-code formats without needing '+' or exit codes:
+          * Ireland with country code: 10-12 digits starting 353 (or 13d 3530...) -> +353...
+          * UK with country code: 11-12 digits starting 44 (or 13d 440...) -> +44...
+          * US/CA: 10 digits starting 2-9 (except 353) or 11 digits starting 1[2-9] -> +1...
+          * Ireland mobile: 10 digits starting 08[35679] or 9 digits starting 8[35679] -> +353...
           * UK mobile & landline: 11 digits starting 01/02/03/07 (and 10-digit 01) -> +44...
           * Ireland landline: 8-10 digits starting 0 (e.g. 01 9d, 021/071/074/091) -> +353...
       - Otherwise uses ``default_country_code`` for national trunk '0' or bare local numbers.
@@ -162,6 +164,18 @@ def normalize_phone_number(
         candidate = "44" + digits[1:]
     elif (cc_digits == "1" or use_smart) and digits.startswith("011") and len(digits) > 6:
         candidate = digits[3:]
+    elif use_smart and digits.startswith("353") and (
+        10 <= len(digits) <= 12 or (digits.startswith("3530") and len(digits) == 13)
+    ):
+        # Ireland country code dialed directly without '+'/'00'/'011'
+        # (353 is not an assigned NANP area code, so 10-12d and 13d 3530... are unambiguously +353)
+        candidate = digits
+    elif use_smart and digits.startswith("44") and (
+        len(digits) in {11, 12} or (digits.startswith("440") and len(digits) == 13)
+    ):
+        # UK country code dialed directly without '+'/'00'/'011'
+        # (US/CA 44x numbers are 10 digits, so 11-12d and 13d 440... are unambiguously +44)
+        candidate = digits
     elif use_smart and len(digits) == 10 and digits[0] in "23456789":
         candidate = "1" + digits
     elif use_smart and len(digits) == 11 and digits[0] == "1" and digits[1] in "23456789":
@@ -173,6 +187,14 @@ def normalize_phone_number(
         and digits[2] in "35679"
     ):
         candidate = "353" + digits[1:]
+    elif (
+        use_smart
+        and len(digits) == 9
+        and digits[0] == "8"
+        and digits[1] in "35679"
+    ):
+        # Irish mobile dialed without '353' or leading '0' (e.g. 83 197 7232 -> +353831977232)
+        candidate = "353" + digits
     elif use_smart and (
         (len(digits) == 11 and digits[:2] in {"01", "02", "03", "07"})
         or (len(digits) == 10 and digits.startswith("01"))

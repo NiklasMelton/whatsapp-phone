@@ -163,11 +163,45 @@ def test_ht801_provisioning_xml_and_dhcp_lease_parsing(tmp_path: Path) -> None:
     assert cfg_node.findtext("P4428") == "1"
     p4200_ie = cfg_node.findtext("P4200") or ""
     assert "08[35679]xxxxxxx" in p4200_ie
+    assert "3538[35679]xxxxxxx" in p4200_ie
+    assert "353x+" in p4200_ie
+    assert "447xxxxxxxxx" in p4200_ie
+    assert "44x+" in p4200_ie
     assert "07xxxxxxxxx" in p4200_ie
-    assert "[2-9]xxxxxxxxx" in p4200_ie
+    assert "1[2-9]xxxxxxxxx" in p4200_ie
     assert "01[2-9]xxxxxxxx" in p4200_ie
     assert "**999" in p4200_ie
     assert "| x |" not in p4200_ie
+
+    # Verify fixed-length rules in the smart dial plan do NOT fire early at 10 digits
+    # for bare 353... / 44... numbers, while US 10d and IE/UK full mobiles fire immediately.
+    raw_rules = [r.strip() for r in p4200_ie.strip("{} ").split("|")]
+    fixed_regexes = [
+        re.compile(
+            "^"
+            + r.replace("*", r"\*").replace("x", "[0-9]")
+            + "$"
+        )
+        for r in raw_rules
+        if "+" not in r
+    ]
+
+    def _fires_immediately(digits: str) -> bool:
+        return any(rx.match(digits) is not None for rx in fixed_regexes)
+
+    assert not _fires_immediately("3538319772")  # 10-digit prefix of 353831977232 must NOT fire
+    assert _fires_immediately("353831977232")  # full 12-digit Irish mobile with 353 fires
+    assert _fires_immediately("3530831977232")  # full 13-digit Irish mobile with 3530 fires
+    assert not _fires_immediately("4479111234")  # 10-digit prefix of 447911123456 must NOT fire
+    assert _fires_immediately("447911123456")  # full 12-digit UK mobile with 44 fires
+    assert not _fires_immediately("831977232")  # 9-digit bare Irish mobile waits for timeout/#
+    assert _fires_immediately("0831977232")  # 10-digit Irish mobile with 0 fires
+    assert _fires_immediately("8166950982")  # 10-digit US fires
+    assert _fires_immediately("3145551234")  # 10-digit US 3xx fires
+    assert _fires_immediately("3525551234")  # 10-digit US 35x (non-353) fires
+    assert _fires_immediately("4155551234")  # 10-digit US 4xx (non-44x) fires
+    assert _fires_immediately("8325551234")  # 10-digit US 83x fires
+    assert _fires_immediately("14405551234")  # 11-digit US 1-44x fires
 
     # Disabling smart_us_uk_ie_dialing reverts to single-country dial plan
     xml_us = build_ht801_provisioning_xml(
