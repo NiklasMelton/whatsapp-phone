@@ -433,3 +433,150 @@ def test_fast_new_chat_dial_bails_early_on_ambiguous_candidates(monkeypatch: Any
         assert "Escape" in page.pressed_keys
 
     asyncio.run(_run())
+
+
+def test_unstick_cdp_pages_replaces_uncommitted_tab_with_about_blank(
+    monkeypatch: Any,
+) -> None:
+    import json
+
+    from whatsapp_phone.whatsapp import controller as ctrl_mod
+
+    calls: list[tuple[str, str]] = []
+    targets = [
+        {"id": "STUCK1", "type": "page", "url": "https://web.whatsapp.com/", "title": ""},
+        {
+            "id": "UI1",
+            "type": "browser_ui",
+            "url": "chrome://omnibox-popup.top-chrome/",
+            "title": "",
+        },
+        {
+            "id": "SW1",
+            "type": "service_worker",
+            "url": "https://web.whatsapp.com/sw.js",
+            "title": "",
+        },
+    ]
+
+    def _fake_http(url: str, *, method: str, timeout: float = 2.0) -> bytes:
+        calls.append((method, url))
+        if url.endswith("/json/list"):
+            return json.dumps(targets).encode("utf-8")
+        return b"{}"
+
+    monkeypatch.setattr(ctrl_mod, "_cdp_http_request", _fake_http)
+
+    closed = ctrl_mod._unstick_cdp_pages_sync("http://127.0.0.1:9222")
+    assert closed == 1
+    assert calls == [
+        ("GET", "http://127.0.0.1:9222/json/list"),
+        ("PUT", "http://127.0.0.1:9222/json/new?about:blank"),
+        ("GET", "http://127.0.0.1:9222/json/close/STUCK1"),
+    ]
+
+
+def test_unstick_cdp_pages_ignores_healthy_and_about_blank_tabs(
+    monkeypatch: Any,
+) -> None:
+    import json
+
+    from whatsapp_phone.whatsapp import controller as ctrl_mod
+
+    calls: list[tuple[str, str]] = []
+    targets = [
+        {"id": "BLANK1", "type": "page", "url": "about:blank", "title": ""},
+        {"id": "OK1", "type": "page", "url": "https://web.whatsapp.com/", "title": "WhatsApp Web"},
+    ]
+
+    def _fake_http(url: str, *, method: str, timeout: float = 2.0) -> bytes:
+        calls.append((method, url))
+        return json.dumps(targets).encode("utf-8")
+
+    monkeypatch.setattr(ctrl_mod, "_cdp_http_request", _fake_http)
+
+    assert ctrl_mod._unstick_cdp_pages_sync("http://127.0.0.1:9222", replace_all=False) == 0
+    assert calls == [("GET", "http://127.0.0.1:9222/json/list")]
+
+    # With replace_all=True (after repeated CDP connect timeouts), only non-blank page is closed
+    # and no extra about:blank is created since BLANK1 already exists.
+    calls.clear()
+    assert ctrl_mod._unstick_cdp_pages_sync("http://127.0.0.1:9222", replace_all=True) == 1
+    assert calls == [
+        ("GET", "http://127.0.0.1:9222/json/list"),
+        ("GET", "http://127.0.0.1:9222/json/close/OK1"),
+    ]
+
+
+def test_connect_cdp_unsticks_stuck_tab_and_keeps_cdp_on_offline_goto_failure(
+    monkeypatch: Any,
+) -> None:
+    from whatsapp_phone.whatsapp.interface import WhatsAppLinkState
+
+    async def _run() -> None:
+        class _FakePage:
+            url = "about:blank"
+
+            async def expose_binding(self, _name: str, _fn: Any) -> None:
+                return None
+
+            def on(self, _evt: str, _fn: Any) -> None:
+                return None
+
+            async def evaluate(self, _js: str, _arg: Any = None) -> None:
+                return None
+
+            async def goto(self, _url: str, **_kwargs: Any) -> None:
+                raise RuntimeError("net::ERR_INTERNET_DISCONNECTED")
+
+        class _FakeContext:
+            pages = [_FakePage()]
+
+        class _FakeBrowser:
+            contexts = [_FakeContext()]
+
+        attempts = {"connect": 0, "unstick": 0}
+
+        class _FakeChromium:
+            async def connect_over_cdp(self, _url: str, timeout: int = 10_000) -> _FakeBrowser:
+                attempts["connect"] += 1
+                if attempts["connect"] == 1:
+                    raise TimeoutError("BrowserType.connect_over_cdp: Timeout 10000ms exceeded.")
+                return _FakeBrowser()
+
+        class _FakePlaywright:
+            chromium = _FakeChromium()
+
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._playwright = _FakePlaywright()
+
+        async def _fake_unstick(*, replace_all: bool = False) -> int:
+            attempts["unstick"] += 1
+            return 1
+
+        monkeypatch.setattr(ctrl, "_try_unstick_cdp_pages", _fake_unstick)
+
+        await ctrl._connect_cdp()
+        assert attempts["connect"] == 2
+        assert attempts["unstick"] == 1
+        assert ctrl._cdp_connected is True
+        assert ctrl._cdp_timeout_streak == 0
+        assert ctrl._link_state == WhatsAppLinkState.LOADING
+
+    asyncio.run(_run())
+
+
+def test_browser_service_starts_on_about_blank_and_daemon_reads_journal() -> None:
+    from pathlib import Path
+
+    repo = Path(__file__).resolve().parents[1]
+    browser_unit = (repo / "install" / "systemd" / "whatsapp-phone-browser.service").read_text(
+        encoding="utf-8"
+    )
+    assert "about:blank" in browser_unit
+    assert "https://web.whatsapp.com/" not in browser_unit
+
+    daemon_unit = (repo / "install" / "systemd" / "whatsapp-phone.service").read_text(
+        encoding="utf-8"
+    )
+    assert "systemd-journal" in daemon_unit

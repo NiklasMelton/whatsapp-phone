@@ -191,7 +191,7 @@ class AppServices:
 
     def __post_init__(self) -> None:
         if self.started_at == 0.0:
-            self.started_at = time.time()
+            self.started_at = time.monotonic()
         if not self.boot_version:
             self.boot_version = get_version()
         if not self.instance_id:
@@ -210,7 +210,7 @@ class AppServices:
         return {
             "version": self.boot_version,
             "instance_id": self.instance_id,
-            "uptime_sec": int(max(0.0, time.time() - self.started_at)),
+            "uptime_sec": int(max(0.0, time.monotonic() - self.started_at)),
             "call": {
                 "state": call_snap.state.value,
                 "peer_name": call_snap.peer_name,
@@ -1052,7 +1052,11 @@ def create_app(services: AppServices) -> Any:
         return JSONResponse(
             content={
                 "ok": reloaded,
-                "message": "WhatsApp Web reloaded." if reloaded else "Browser not connected.",
+                "message": (
+                    "WhatsApp Web reloaded."
+                    if reloaded
+                    else "Browser not connected — try 'Restart Audio & Browser' below."
+                ),
             }
         )
 

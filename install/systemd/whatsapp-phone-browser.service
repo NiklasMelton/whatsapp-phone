@@ -35,7 +35,7 @@ ExecStart=/bin/sh -c 'exec /usr/bin/chromium \
   --disk-cache-dir=/tmp/whatsapp-phone-chrome-cache \
   --window-size=1280,800 \
   ${CHROMIUM_EXTRA_FLAGS} \
-  https://web.whatsapp.com/'
+  about:blank'
 Restart=always
 RestartSec=5
 TimeoutStopSec=15

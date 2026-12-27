@@ -12,6 +12,8 @@ import io
 import json
 import logging
 import re
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any
 
@@ -161,6 +163,75 @@ _OBSERVER_JS = r"""
 """
 
 
+def _cdp_http_request(url: str, *, method: str, timeout: float = 2.0) -> bytes:
+    req = urllib.request.Request(url, method=method)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        return bytes(resp.read())
+
+
+def _unstick_cdp_pages_sync(cdp_url: str, *, replace_all: bool = False) -> int:
+    """Replace stuck/uncommitted Chromium tabs with `about:blank` over DevTools HTTP."""
+    base = cdp_url.rstrip("/")
+    try:
+        raw = _cdp_http_request(f"{base}/json/list", method="GET", timeout=2.0)
+        targets = json.loads(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        return 0
+    if not isinstance(targets, list):
+        return 0
+
+    page_targets = [
+        t
+        for t in targets
+        if isinstance(t, dict) and t.get("type") == "page" and str(t.get("id") or "").strip()
+    ]
+    stuck_ids: list[str] = []
+    has_blank = False
+    for target in page_targets:
+        tid = str(target.get("id") or "").strip()
+        url = str(target.get("url") or "").strip()
+        title = str(target.get("title") or "").strip()
+        if url == "about:blank":
+            has_blank = True
+            continue
+        if replace_all or title == "":
+            stuck_ids.append(tid)
+
+    if not stuck_ids:
+        return 0
+
+    if not has_blank:
+        created_blank = False
+        for method in ("PUT", "GET"):
+            try:
+                _cdp_http_request(f"{base}/json/new?about:blank", method=method, timeout=2.0)
+                created_blank = True
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 405:
+                    continue
+                break
+            except Exception:
+                break
+        if not created_blank and len(stuck_ids) >= len(page_targets):
+            return 0
+
+    closed = 0
+    for tid in stuck_ids:
+        for method in ("GET", "PUT"):
+            try:
+                _cdp_http_request(f"{base}/json/close/{tid}", method=method, timeout=2.0)
+                closed += 1
+                break
+            except urllib.error.HTTPError as exc:
+                if exc.code == 405:
+                    continue
+                break
+            except Exception:
+                break
+    return closed
+
+
 class PlaywrightWhatsAppController:
     """Controls WhatsApp Web via Playwright connected over CDP to system Chromium."""
 
@@ -194,6 +265,7 @@ class PlaywrightWhatsAppController:
         self._last_dial_click_ts: float = 0.0
         self._last_auto_reload_ts: float = 0.0
         self._loading_since_ts: float | None = None
+        self._cdp_timeout_streak: int = 0
         self._active_chat_phone: str | None = None
         self._active_chat_title: str | None = None
 
@@ -329,19 +401,57 @@ class PlaywrightWhatsAppController:
                     await self._disconnect_cdp()
             await asyncio.sleep(self.health_interval_sec)
 
+    async def _try_unstick_cdp_pages(self, *, replace_all: bool = False) -> int:
+        """Replace uncommitted/hung Chromium page targets blocking Playwright CDP attach.
+
+        When Chromium starts navigating to a URL while offline (or in captive-portal AP mode),
+        a tab can remain uncommitted (`frameTree.frame.url == ""`), causing Playwright's
+        `connect_over_cdp` to time out indefinitely in `FrameSession._initialize()`.
+        Opening a fresh `about:blank` tab and closing stuck tab(s) via Chromium's DevTools
+        HTTP endpoints unblocks CDP without needing to restart Chromium or PipeWire.
+        """
+        return await asyncio.to_thread(
+            _unstick_cdp_pages_sync,
+            self.cdp_url,
+            replace_all=replace_all,
+        )
+
     async def _connect_cdp(self) -> None:
         from playwright.async_api import async_playwright
 
         if self._playwright is None:
             self._playwright = await async_playwright().start()
 
-        try:
-            self._browser = await self._playwright.chromium.connect_over_cdp(
-                self.cdp_url, timeout=10_000
-            )
-        except Exception as exc:
+        connect_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                self._browser = await self._playwright.chromium.connect_over_cdp(
+                    self.cdp_url, timeout=10_000
+                )
+                connect_exc = None
+                self._cdp_timeout_streak = 0
+                break
+            except Exception as exc:
+                connect_exc = exc
+                is_timeout = isinstance(exc, TimeoutError) or "timeout" in str(exc).lower()
+                if is_timeout:
+                    self._cdp_timeout_streak += 1
+                    if attempt == 0:
+                        unstuck = await self._try_unstick_cdp_pages(
+                            replace_all=self._cdp_timeout_streak >= 2
+                        )
+                        if unstuck > 0:
+                            logger.warning(
+                                "Closed %d stuck Chromium tab(s) blocking CDP connect; retrying",
+                                unstuck,
+                            )
+                            await asyncio.sleep(0.3)
+                            continue
+                break
+
+        if connect_exc is not None:
             self._cdp_connected = False
-            self._last_error = f"CDP connect failed: {exc}"
+            self._last_error = f"CDP connect failed: {connect_exc}"
             await self._set_link_state(WhatsAppLinkState.DISCONNECTED)
             return
 
@@ -364,8 +474,18 @@ class PlaywrightWhatsAppController:
 
         base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
         if "web.whatsapp.com" not in (page.url or ""):
-            await page.goto(base_url, wait_until="domcontentloaded", timeout=30_000)
-            await self._install_observer(page)
+            try:
+                await page.goto(base_url, wait_until="domcontentloaded", timeout=20_000)
+                await self._install_observer(page)
+            except Exception as exc:
+                self._last_auto_reload_ts = asyncio.get_running_loop().time()
+                self._last_error = f"Initial WhatsApp load failed (retrying): {exc}"
+                logger.warning(
+                    "Initial navigation to %s failed (%s); keeping CDP connected to retry",
+                    base_url,
+                    exc,
+                )
+                await self._set_link_state(WhatsAppLinkState.LOADING)
 
     async def _disconnect_cdp(self) -> None:
         was_connected = self._cdp_connected
@@ -530,6 +650,7 @@ class PlaywrightWhatsAppController:
 
         if probe.get("loggedIn"):
             self._loading_since_ts = None
+            self._last_error = None
             await self._dismiss_blocking_overlays()
             await self._set_link_state(WhatsAppLinkState.LINKED)
             return
@@ -538,6 +659,7 @@ class PlaywrightWhatsAppController:
             self.selectors.linking_phone_number.get("link_with_phone_button", ()), timeout_ms=250
         ):
             self._loading_since_ts = None
+            self._last_error = None
             await self._set_link_state(WhatsAppLinkState.NEEDS_LINK)
             return
 
