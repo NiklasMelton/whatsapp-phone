@@ -740,3 +740,72 @@ def test_disconnect_account_falls_back_to_storage_wipe_and_reload(
         assert await ctrl.disconnect_account() is False
 
     asyncio.run(_run())
+
+
+def test_health_check_keeps_needs_link_during_phone_pairing_and_flags_disabled_web_calling() -> (
+    None
+):
+    from whatsapp_phone.whatsapp.interface import WhatsAppLinkState
+
+    async def _run() -> None:
+        class _ProbePage:
+            def __init__(self, probe_result: dict[str, bool]) -> None:
+                self.probe_result = probe_result
+                self.goto_calls: list[str] = []
+
+            async def evaluate(self, script: str, arg: Any = None) -> Any:
+                if "isErrorPage" in script:
+                    return {"href": "https://web.whatsapp.com/", "isErrorPage": False}
+                if isinstance(arg, dict) and "phoneInput" in arg:
+                    return self.probe_result
+                if isinstance(arg, dict) and "callGuardSels" in arg:
+                    return {"action": "none", "text": ""}
+                if isinstance(arg, list):
+                    return {"matched": None, "unsupported": False}
+                return None
+
+            async def goto(self, url: str, **_kwargs: Any) -> None:
+                self.goto_calls.append(url)
+
+        # 1. Phone-number / pairing-code screen stays NEEDS_LINK (never flips to LOADING / reloads)
+        page = _ProbePage(
+            {
+                "useHere": False,
+                "nux": False,
+                "loggedIn": False,
+                "callingDisabled": False,
+                "qr": False,
+                "phoneLinking": True,
+                "activeSync": False,
+            }
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+        ctrl._loading_since_ts = 1.0
+
+        await ctrl._check_health_and_state()
+        assert ctrl._link_state == WhatsAppLinkState.NEEDS_LINK
+        assert ctrl._loading_since_ts is None
+        assert page.goto_calls == []
+
+        # 2. Logged-in account with Meta Web Calling disabled surfaces a clear UI warning
+        page.probe_result = {
+            "useHere": False,
+            "nux": False,
+            "loggedIn": True,
+            "callingDisabled": True,
+            "qr": False,
+            "phoneLinking": False,
+            "activeSync": False,
+        }
+        await ctrl._check_health_and_state()
+        assert ctrl._link_state == WhatsAppLinkState.LINKED
+        assert any("enable_web_calling=false" in w for w in ctrl.status().selector_warnings)
+
+        # 3. Warning clears automatically once Web Calling is enabled
+        page.probe_result["callingDisabled"] = False
+        await ctrl._check_health_and_state()
+        assert not any("enable_web_calling=false" in w for w in ctrl.status().selector_warnings)
+
+    asyncio.run(_run())

@@ -732,7 +732,7 @@ class PlaywrightWhatsAppController:
         # ~1s of Playwright locator timeouts on Chromium's main thread every 5s.
         probe: dict[str, bool] = await asyncio.wait_for(
             self._page.evaluate(
-                """({loggedIn, nux, qr}) => {
+                """({loggedIn, nux, qr, phoneInput, pairingCode, loadingMarkers}) => {
                     const anyVis = (sels) => {
                         for (const s of sels || []) {
                             try {
@@ -756,17 +756,47 @@ class PlaywrightWhatsAppController:
                                 /use here/i.test(el.innerText || "")
                             );
                         });
+                    const isLoggedIn = anyVis(loggedIn);
+                    let callingDisabled = false;
+                    if (isLoggedIn) {
+                        try {
+                            if (typeof window.require === "function") {
+                                const gating = window.require("WAWebVoipGatingUtils");
+                                if (
+                                    gating &&
+                                    typeof gating.isCallingEnabled === "function" &&
+                                    gating.isCallingEnabled() === false
+                                ) {
+                                    callingDisabled = true;
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                    const bodyText = (document.body && document.body.innerText) || "";
+                    const activeSync =
+                        anyVis(loadingMarkers) ||
+                        /messages are downloading|organizing messages|loading your chats/i.test(
+                            bodyText
+                        );
                     return {
                         useHere: hasUseHere,
                         nux: anyVis(nux),
-                        loggedIn: anyVis(loggedIn),
+                        loggedIn: isLoggedIn,
+                        callingDisabled,
                         qr: anyVis(qr),
+                        phoneLinking: anyVis(phoneInput) || anyVis(pairingCode),
+                        activeSync,
                     };
                 }""",
                 {
                     "loggedIn": list(self.selectors.app_state.get("logged_in_markers", ())),
                     "nux": list(self.selectors.app_state.get("nux_close_button", ())),
                     "qr": list(self.selectors.app_state.get("qr_canvas", ())),
+                    "phoneInput": list(self.selectors.linking_phone_number.get("phone_input", ())),
+                    "pairingCode": list(
+                        self.selectors.linking_phone_number.get("pairing_code_container", ())
+                    ),
+                    "loadingMarkers": list(self.selectors.app_state.get("loading_markers", ())),
                 },
             ),
             timeout=4.0,
@@ -793,27 +823,53 @@ class PlaywrightWhatsAppController:
                 with contextlib.suppress(Exception):
                     await nux_close.click()
 
+        calling_disabled_msg = (
+            "WhatsApp Web calling is not enabled on this WhatsApp account by Meta yet "
+            "(enable_web_calling=false); outgoing calls and incoming rings will not work "
+            "until Meta enables Web Calling for this account."
+        )
         if probe.get("loggedIn"):
             self._loading_since_ts = None
             self._last_error = None
+            if probe.get("callingDisabled"):
+                if calling_disabled_msg not in self._selector_warnings:
+                    self._selector_warnings.append(calling_disabled_msg)
+                    logger.warning(calling_disabled_msg)
+            elif calling_disabled_msg in self._selector_warnings:
+                self._selector_warnings.remove(calling_disabled_msg)
             await self._dismiss_blocking_overlays()
             await self._set_link_state(WhatsAppLinkState.LINKED)
             return
 
-        if probe.get("qr") or await self._first_visible(
-            self.selectors.linking_phone_number.get("link_with_phone_button", ()), timeout_ms=250
+        if calling_disabled_msg in self._selector_warnings:
+            self._selector_warnings.remove(calling_disabled_msg)
+
+        if (
+            probe.get("qr")
+            or probe.get("phoneLinking")
+            or await self._first_visible(
+                self.selectors.linking_phone_number.get("link_with_phone_button", ()),
+                timeout_ms=250,
+            )
         ):
             self._loading_since_ts = None
             self._last_error = None
             await self._set_link_state(WhatsAppLinkState.NEEDS_LINK)
             return
 
+        reload_after_sec = 300.0 if probe.get("activeSync") else 60.0
         if self._loading_since_ts is None:
             self._loading_since_ts = now
-        elif now - self._loading_since_ts >= 60.0 and now - self._last_auto_reload_ts >= 60.0:
+        elif (
+            now - self._loading_since_ts >= reload_after_sec
+            and now - self._last_auto_reload_ts >= 60.0
+        ):
             self._last_auto_reload_ts = now
             self._loading_since_ts = now
-            logger.warning("WhatsApp Web stuck in loading state for >60s; auto-reloading")
+            logger.warning(
+                "WhatsApp Web stuck in loading state for >%.0fs; auto-reloading",
+                reload_after_sec,
+            )
             base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
             with contextlib.suppress(Exception):
                 await self._page.goto(base_url, wait_until="domcontentloaded", timeout=25_000)
@@ -1781,56 +1837,105 @@ class PlaywrightWhatsAppController:
         if self._link_state == WhatsAppLinkState.LINKED:
             raise RuntimeError("WhatsApp is already linked")
 
+        qr_back_sels = self.selectors.linking_phone_number.get(
+            "link_with_qr_button",
+            (
+                "[data-testid='link_device_phone_number_qr_link']",
+                "button:has-text('Log in with QR code')",
+                "div[role='button']:has-text('Log in with QR code')",
+                "span[role='button']:has-text('Log in with QR code')",
+                "button:has-text('Link with QR code')",
+                "div[role='button']:has-text('Link with QR code')",
+            ),
+        )
+        link_phone_sels = self.selectors.linking_phone_number.get("link_with_phone_button", ())
+        phone_input_sels = self.selectors.linking_phone_number.get("phone_input", ())
+
         async with self._nav_lock:
-            base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
-            if "web.whatsapp.com" not in (self._page.url or ""):
-                await self._page.goto(base_url, wait_until="domcontentloaded", timeout=20_000)
+            try:
+                base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+                if "web.whatsapp.com" not in (self._page.url or ""):
+                    await self._page.goto(base_url, wait_until="domcontentloaded", timeout=20_000)
 
-            link_btn = await self._first_visible(
-                self.selectors.linking_phone_number.get("link_with_phone_button", ()),
-                timeout_ms=8000,
-            )
-            if link_btn is not None:
-                await link_btn.click()
+                phone_input = await self._first_visible(phone_input_sels, timeout_ms=400)
+                if phone_input is None:
+                    link_btn = await self._first_visible(link_phone_sels, timeout_ms=3000)
+                    if link_btn is None:
+                        # Likely already on a previous 8-character code screen; return to QR first.
+                        qr_back = await self._first_visible(qr_back_sels, timeout_ms=1000)
+                        if qr_back is not None:
+                            await qr_back.click()
+                        else:
+                            await self._page.goto(
+                                base_url, wait_until="domcontentloaded", timeout=20_000
+                            )
+                        link_btn = await self._first_visible(link_phone_sels, timeout_ms=8000)
+                    if link_btn is not None:
+                        await link_btn.click()
+                    phone_input = await self._first_visible(phone_input_sels, timeout_ms=8000)
 
-            phone_input = await self._first_visible(
-                self.selectors.linking_phone_number.get("phone_input", ()),
-                timeout_ms=8000,
-            )
-            if phone_input is None:
-                raise RuntimeError("Could not locate WhatsApp phone number input field")
+                if phone_input is None:
+                    raise RuntimeError("Could not locate WhatsApp phone number input field")
 
-            await phone_input.click()
-            await phone_input.fill("")
-            await phone_input.fill(e164_phone)
+                await phone_input.click()
+                await phone_input.fill("")
+                await phone_input.fill(e164_phone)
 
-            next_btn = await self._first_visible(
-                self.selectors.linking_phone_number.get("next_button", ()),
-                timeout_ms=5000,
-            )
-            if next_btn is None:
-                raise RuntimeError("Could not locate WhatsApp 'Next' button")
-            await next_btn.click()
+                next_btn = await self._first_visible(
+                    self.selectors.linking_phone_number.get("next_button", ()),
+                    timeout_ms=5000,
+                )
+                if next_btn is None:
+                    raise RuntimeError("Could not locate WhatsApp 'Next' button")
+                await next_btn.click()
 
-            container = await self._first_visible(
-                self.selectors.linking_phone_number.get("pairing_code_container", ()),
-                timeout_ms=15_000,
-            )
-            if container is None:
-                raise RuntimeError("Timed out waiting for WhatsApp 8-character pairing code")
+                container = await self._first_visible(
+                    self.selectors.linking_phone_number.get("pairing_code_container", ()),
+                    timeout_ms=15_000,
+                )
+                if container is None:
+                    raise RuntimeError("Timed out waiting for WhatsApp 8-character pairing code")
 
-            data_code = await container.get_attribute("data-link-code")
-            raw_text = data_code or (await container.inner_text())
-            chars = re.sub(r"[^A-Za-z0-9]", "", raw_text).upper()
-            if len(chars) < 8:
-                raise RuntimeError(f"Unexpected pairing code output: {json.dumps(raw_text)}")
-            return f"{chars[:4]}-{chars[4:8]}"
+                data_code = await container.get_attribute("data-link-code")
+                raw_text = data_code or (await container.inner_text())
+                chars = re.sub(r"[^A-Za-z0-9]", "", raw_text).upper()
+                if len(chars) < 8:
+                    raise RuntimeError(f"Unexpected pairing code output: {json.dumps(raw_text)}")
+                self._loading_since_ts = None
+                self._last_error = None
+                await self._set_link_state(WhatsAppLinkState.NEEDS_LINK)
+                return f"{chars[:4]}-{chars[4:8]}"
+            except Exception as exc:
+                logger.warning("request_phone_pairing_code failed for %s: %s", e164_phone, exc)
+                raise
 
     async def get_qr_code_png(self) -> bytes | None:
         if not self._cdp_connected or self._page is None:
             return None
         if self._link_state == WhatsAppLinkState.LINKED:
             return None
+        if self._nav_lock.locked():
+            return None
+
+        qr_back_sels = self.selectors.linking_phone_number.get(
+            "link_with_qr_button",
+            (
+                "[data-testid='link_device_phone_number_qr_link']",
+                "button:has-text('Log in with QR code')",
+                "div[role='button']:has-text('Log in with QR code')",
+                "span[role='button']:has-text('Log in with QR code')",
+                "button:has-text('Link with QR code')",
+                "div[role='button']:has-text('Link with QR code')",
+            ),
+        )
+
+        # If currently on the phone-number / 8-char code screen, switch back to QR screen
+        if not await self._any_visible_fast(self.selectors.app_state.get("qr_canvas", ())):
+            qr_back = await self._first_visible(qr_back_sels, timeout_ms=250)
+            if qr_back is not None:
+                with contextlib.suppress(Exception):
+                    await qr_back.click()
+                    await asyncio.sleep(0.8)
 
         reload_btn = await self._first_visible(
             self.selectors.app_state.get("qr_reload_button", ()), timeout_ms=200
