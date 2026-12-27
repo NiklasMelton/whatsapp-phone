@@ -35,6 +35,20 @@
     "loading_markers": [
       "progress",
       "[data-testid='startup']"
+    ],
+    "menu_button": [
+      "button[aria-label='Menu']",
+      "div[role='button'][aria-label='Menu']",
+      "span[data-icon='menu']"
+    ],
+    "logout_menu_item": [
+      "div[role='button']:has-text('Log out')",
+      "li:has-text('Log out')",
+      "button:has-text('Log out')"
+    ],
+    "logout_confirm_button": [
+      "div[role='dialog'] button:has-text('Log out')",
+      "div[data-animate-modal-popup='true'] button:has-text('Log out')"
     ]
   },
   "linking_phone_number": {

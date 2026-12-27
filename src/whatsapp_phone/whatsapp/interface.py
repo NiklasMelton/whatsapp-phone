@@ -110,3 +110,7 @@ class WhatsAppController(Protocol):
     async def reload_page(self) -> bool:
         """Safely reload the WhatsApp Web browser tab (maintenance / recovery)."""
         ...
+
+    async def disconnect_account(self) -> bool:
+        """Log out / unlink the currently linked WhatsApp Web account."""
+        ...

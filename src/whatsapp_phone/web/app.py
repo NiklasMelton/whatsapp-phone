@@ -771,6 +771,37 @@ def create_app(services: AppServices) -> Any:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.post("/api/whatsapp/disconnect")
+    async def api_whatsapp_disconnect() -> Response:
+        if services.orchestrator.is_busy_for_update:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "ok": False,
+                    "message": "Cannot disconnect WhatsApp while a call is active.",
+                },
+            )
+        disconnected = await services.whatsapp.disconnect_account()
+        wa = services.whatsapp.status()
+        if not disconnected:
+            return JSONResponse(
+                status_code=503,
+                content={
+                    "ok": False,
+                    "message": "Could not disconnect WhatsApp — browser is not connected.",
+                },
+            )
+        return JSONResponse(
+            content={
+                "ok": True,
+                "whatsapp": {
+                    "link_state": wa.link_state.value,
+                    "linked": wa.link_state == WhatsAppLinkState.LINKED,
+                },
+                "message": "WhatsApp disconnected. You can now link a new account below.",
+            }
+        )
+
     # --- Speed Dial CRUD ---
     @app.get("/api/speed-dial")
     async def api_list_speed_dial() -> dict[str, Any]:

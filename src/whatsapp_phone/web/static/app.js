@@ -211,6 +211,10 @@
 
       $("wa-linked-banner").classList.toggle("hidden", !waIsLinked);
       $("wa-link-controls").classList.toggle("hidden", !waNeedsLink);
+      if (waIsLinked && $("wa-disconnect-msg") && $("wa-disconnect-msg").dataset.disconnected === "1") {
+        $("wa-disconnect-msg").textContent = "";
+        delete $("wa-disconnect-msg").dataset.disconnected;
+      }
       if (!waNeedsLink) syncQrPolling();
 
       const warns = s.whatsapp.selector_warnings || [];
@@ -341,6 +345,33 @@
 
   // WhatsApp QR Code (manual refresh trigger)
   $("btn-refresh-qr").addEventListener("click", loadQrNow);
+
+  // Disconnect linked WhatsApp account
+  if ($("btn-wa-disconnect")) {
+    $("btn-wa-disconnect").addEventListener("click", async () => {
+      if (
+        !confirm(
+          "Disconnect the linked WhatsApp account? You will need to link a WhatsApp account again before making or receiving calls."
+        )
+      ) {
+        return;
+      }
+      const btn = $("btn-wa-disconnect");
+      const msgEl = $("wa-disconnect-msg");
+      btn.disabled = true;
+      msgEl.textContent = "Disconnecting WhatsApp account...";
+      try {
+        const res = await api("/api/whatsapp/disconnect", { method: "POST" });
+        msgEl.textContent = res.message || "WhatsApp disconnected.";
+        msgEl.dataset.disconnected = "1";
+        await refreshStatus(true);
+      } catch (err) {
+        msgEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
+  }
 
   // Country code & Audio
   $("country-form").addEventListener("submit", async (e) => {

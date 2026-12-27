@@ -580,3 +580,163 @@ def test_browser_service_starts_on_about_blank_and_daemon_reads_journal() -> Non
         encoding="utf-8"
     )
     assert "systemd-journal" in daemon_unit
+
+
+def test_disconnect_account_graceful_ui_logout() -> None:
+    from whatsapp_phone.whatsapp.interface import WhatsAppLinkState
+
+    async def _run() -> None:
+        class _LogoutLocator:
+            def __init__(self, page: Any, sel: str) -> None:
+                self._page = page
+                self._sel = sel
+
+            @property
+            def first(self) -> _LogoutLocator:
+                return self
+
+            async def is_visible(self) -> bool:
+                return self._sel in self._page.visible
+
+            async def click(self, *, timeout: int = 2000) -> None:
+                self._page.clicks.append(self._sel)
+                if self._sel == "button[aria-label='Menu']":
+                    self._page.visible.add("div[role='button']:has-text('Log out')")
+                elif self._sel == "div[role='button']:has-text('Log out')":
+                    self._page.visible.add("div[role='dialog'] button:has-text('Log out')")
+                elif self._sel == "div[role='dialog'] button:has-text('Log out')":
+                    self._page.visible.discard("#pane-side")
+                    self._page.visible.add("canvas[aria-label*='Scan']")
+
+        class _LogoutPage:
+            def __init__(self) -> None:
+                self.visible: set[str] = {"#pane-side", "button[aria-label='Menu']"}
+                self.clicks: list[str] = []
+                self.goto_calls: list[str] = []
+                self.keyboard = _FakeKeyboard(self)  # type: ignore[arg-type]
+                self.pressed_keys: list[str] = []
+
+            def locator(self, sel: str) -> _LogoutLocator:
+                return _LogoutLocator(self, sel)
+
+            async def evaluate(self, _script: str, arg: Any = None) -> Any:
+                if isinstance(arg, list):
+                    for sel in arg:
+                        if sel in self.visible:
+                            return {"matched": sel, "unsupported": False}
+                    return {"matched": None, "unsupported": False}
+                return None
+
+            async def goto(self, url: str, **_kwargs: Any) -> None:
+                self.goto_calls.append(url)
+
+        page = _LogoutPage()
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+        ctrl._link_state = WhatsAppLinkState.LINKED
+        ctrl._active_chat_phone = "+353871234567"
+
+        ok = await ctrl.disconnect_account()
+        assert ok is True
+        assert page.clicks == [
+            "button[aria-label='Menu']",
+            "div[role='button']:has-text('Log out')",
+            "div[role='dialog'] button:has-text('Log out')",
+        ]
+        assert page.goto_calls == []
+        assert ctrl._active_chat_phone is None
+        assert ctrl._link_state == WhatsAppLinkState.NEEDS_LINK
+
+    asyncio.run(_run())
+
+
+def test_disconnect_account_falls_back_to_storage_wipe_and_reload(
+    monkeypatch: Any,
+) -> None:
+    from whatsapp_phone.whatsapp.interface import WhatsAppLinkState
+
+    async def _run() -> None:
+        cdp_calls: list[tuple[str, dict[str, Any]]] = []
+        cookies_cleared = {"count": 0}
+        cdp_detached = {"count": 0}
+
+        class _FakeCdp:
+            async def send(self, method: str, params: dict[str, Any]) -> None:
+                cdp_calls.append((method, params))
+
+            async def detach(self) -> None:
+                cdp_detached["count"] += 1
+
+        class _FakeContext:
+            async def new_cdp_session(self, _page: Any) -> _FakeCdp:
+                return _FakeCdp()
+
+            async def clear_cookies(self) -> None:
+                cookies_cleared["count"] += 1
+
+        class _MissingLocator:
+            @property
+            def first(self) -> _MissingLocator:
+                return self
+
+            async def is_visible(self) -> bool:
+                return False
+
+        class _FallbackPage:
+            def __init__(self) -> None:
+                self.context = _FakeContext()
+                self.goto_calls: list[str] = []
+                self.reloaded = False
+
+            def locator(self, _sel: str) -> _MissingLocator:
+                return _MissingLocator()
+
+            async def evaluate(self, _script: str, arg: Any = None) -> Any:
+                if isinstance(arg, list):
+                    if self.reloaded and "canvas[aria-label*='Scan']" in arg:
+                        return {"matched": "canvas[aria-label*='Scan']", "unsupported": False}
+                    if not self.reloaded and "#pane-side" in arg:
+                        return {"matched": "#pane-side", "unsupported": False}
+                    return {"matched": None, "unsupported": False}
+                return None
+
+            async def goto(self, url: str, **_kwargs: Any) -> None:
+                self.goto_calls.append(url)
+                self.reloaded = True
+
+        real_sleep = asyncio.sleep
+        ticks = [0.0]
+
+        class _FastLoop:
+            def time(self) -> float:
+                ticks[0] += 0.6
+                return ticks[0]
+
+        monkeypatch.setattr(asyncio, "get_running_loop", lambda: _FastLoop())
+        monkeypatch.setattr(asyncio, "sleep", lambda _s: real_sleep(0))
+
+        page = _FallbackPage()
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+        ctrl._link_state = WhatsAppLinkState.LINKED
+
+        ok = await ctrl.disconnect_account()
+        assert ok is True
+        assert cdp_calls == [
+            (
+                "Storage.clearDataForOrigin",
+                {"origin": "https://web.whatsapp.com", "storageTypes": "all"},
+            )
+        ]
+        assert cdp_detached["count"] == 1
+        assert cookies_cleared["count"] == 1
+        assert page.goto_calls == ["https://web.whatsapp.com/"]
+        assert ctrl._link_state == WhatsAppLinkState.NEEDS_LINK
+
+        # Disconnected browser returns False safely
+        ctrl._cdp_connected = False
+        assert await ctrl.disconnect_account() is False
+
+    asyncio.run(_run())

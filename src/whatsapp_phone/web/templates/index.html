@@ -62,8 +62,10 @@
     <section class="card" id="section-link">
       <h2>Link WhatsApp Account</h2>
       <div id="wa-linked-banner" class="linked-banner {{ '' if status.whatsapp.linked else 'hidden' }}">
-        WhatsApp is linked and ready for calls!
+        <span class="linked-banner-text">WhatsApp is linked and ready for calls!</span>
+        <button type="button" id="btn-wa-disconnect" class="btn danger">Disconnect WhatsApp</button>
       </div>
+      <div id="wa-disconnect-msg" class="feedback"></div>
       <div id="wa-selector-warn" class="warn-banner hidden"></div>
       <div id="wa-link-controls" class="{{ 'hidden' if status.whatsapp.linked else '' }}">
         <p class="hint">

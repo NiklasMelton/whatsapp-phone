@@ -116,9 +116,13 @@ def test_wifi_status_payload_and_ui_template_controls(tmp_path: Path) -> None:
     assert 'id="wifi-current-ssid"' in html
     assert 'id="btn-wifi-forget"' in html
     assert "Forget Network" in html
+    assert 'id="btn-wa-disconnect"' in html
+    assert "Disconnect WhatsApp" in html
     assert ".container.wifi-setup-only > :not(#section-wifi)" in css
     assert "btn-wifi-forget" in js
     assert "/api/wifi/forget" in js
+    assert "btn-wa-disconnect" in js
+    assert "/api/whatsapp/disconnect" in js
     assert "renderWifiStatus" in js
     assert "wifi-setup-only" in js
 
@@ -246,6 +250,26 @@ def test_fastapi_routes_when_installed(tmp_path: Path) -> None:
     qr = client.get("/api/whatsapp/qr.png")
     assert qr.status_code == 200
     assert qr.headers["content-type"] == "image/png"
+
+    # Disconnect linked WhatsApp account (rejected during active call, succeeds when idle)
+    import asyncio
+
+    from whatsapp_phone.state_machine import CallState
+    from whatsapp_phone.whatsapp.interface import WhatsAppLinkState
+
+    asyncio.run(services.whatsapp.set_link_state(WhatsAppLinkState.LINKED))  # type: ignore[attr-defined]
+    services.orchestrator._state = CallState.IN_CALL
+    busy_disc = client.post("/api/whatsapp/disconnect")
+    assert busy_disc.status_code == 409
+    assert busy_disc.json()["ok"] is False
+
+    services.orchestrator._state = CallState.IDLE
+    disc = client.post("/api/whatsapp/disconnect")
+    assert disc.status_code == 200
+    assert disc.json()["ok"] is True
+    assert disc.json()["whatsapp"]["linked"] is False
+    assert disc.json()["whatsapp"]["link_state"] == "needs_link"
+    assert services.whatsapp.disconnect_count == 1  # type: ignore[attr-defined]
 
     # Speed dial CRUD
     add = client.post(

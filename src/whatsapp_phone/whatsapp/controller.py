@@ -298,6 +298,151 @@ class PlaywrightWhatsAppController:
                 self._last_error = f"reload_page failed: {exc}"
                 return False
 
+    async def disconnect_account(self) -> bool:
+        """Log out / unlink the currently linked WhatsApp Web account.
+
+        First attempts a graceful UI logout so WhatsApp revokes the linked device on the
+        phone immediately, then falls back to clearing browser origin storage/cookies and
+        reloading WhatsApp Web so unlinking always succeeds even if Meta tweaks menu DOM.
+        """
+        if not self._cdp_connected or self._page is None:
+            return False
+
+        self._cancel_background_call_tasks()
+        async with self._nav_lock:
+            page = self._page
+            if page is None:
+                return False
+
+            base_url = self.selectors.urls.get("base", "https://web.whatsapp.com/")
+            logged_in_sels = self.selectors.app_state.get("logged_in_markers", ())
+            qr_sels = self.selectors.app_state.get("qr_canvas", ())
+            phone_link_sels = self.selectors.linking_phone_number.get(
+                "link_with_phone_button", ()
+            )
+            menu_sels = self.selectors.app_state.get(
+                "menu_button",
+                (
+                    "button[aria-label='Menu']",
+                    "div[role='button'][aria-label='Menu']",
+                    "span[data-icon='menu']",
+                ),
+            )
+            logout_item_sels = self.selectors.app_state.get(
+                "logout_menu_item",
+                (
+                    "div[role='button']:has-text('Log out')",
+                    "li:has-text('Log out')",
+                    "button:has-text('Log out')",
+                ),
+            )
+            logout_confirm_sels = self.selectors.app_state.get(
+                "logout_confirm_button",
+                (
+                    "div[role='dialog'] button:has-text('Log out')",
+                    "div[data-animate-modal-popup='true'] button:has-text('Log out')",
+                ),
+            )
+
+            self._active_chat_phone = None
+            self._active_chat_title = None
+            self._loading_since_ts = None
+
+            ui_logged_out = False
+            try:
+                if await self._any_visible_fast(logged_in_sels):
+                    menu_btn = await self._first_visible(menu_sels, timeout_ms=1500)
+                    if menu_btn is not None:
+                        await menu_btn.click(timeout=2000)
+                        logout_item = await self._first_visible(logout_item_sels, timeout_ms=2000)
+                        if logout_item is not None:
+                            await logout_item.click(timeout=2000)
+                            confirm_btn = await self._first_visible(
+                                logout_confirm_sels, timeout_ms=2500
+                            )
+                            if confirm_btn is not None:
+                                await confirm_btn.click(timeout=2000)
+                                settle_deadline = asyncio.get_running_loop().time() + 4.0
+                                while asyncio.get_running_loop().time() < settle_deadline:
+                                    if not await self._any_visible_fast(logged_in_sels):
+                                        ui_logged_out = True
+                                        break
+                                    await asyncio.sleep(0.2)
+                        else:
+                            with contextlib.suppress(Exception):
+                                await page.keyboard.press("Escape")
+            except Exception as exc:
+                logger.warning("Graceful WhatsApp UI logout failed (%s); wiping session", exc)
+
+            if not ui_logged_out:
+                logger.info("Clearing WhatsApp Web origin storage and cookies to unlink session")
+                await self._clear_whatsapp_origin_data(page, base_url)
+                try:
+                    await page.goto(base_url, wait_until="domcontentloaded", timeout=25_000)
+                    await self._install_observer(page)
+                except Exception as exc:
+                    self._last_error = f"disconnect reload failed: {exc}"
+                    logger.warning("Reload after WhatsApp disconnect failed: %s", exc)
+                    await self._set_link_state(WhatsAppLinkState.LOADING)
+                    return False
+
+            self._last_error = None
+            needs_link = await self._any_visible_fast(qr_sels) or (
+                await self._first_visible(phone_link_sels, timeout_ms=400) is not None
+            )
+            await self._set_link_state(
+                WhatsAppLinkState.NEEDS_LINK if needs_link else WhatsAppLinkState.LOADING
+            )
+            logger.info(
+                "WhatsApp account disconnected (method=%s)",
+                "ui_logout" if ui_logged_out else "storage_wipe",
+            )
+            return True
+
+    async def _clear_whatsapp_origin_data(self, page: Any, base_url: str) -> None:
+        """Clear cookies, IndexedDB, localStorage, and service workers for web.whatsapp.com."""
+        origin = base_url.rstrip("/")
+        context = getattr(page, "context", None)
+        if context is not None:
+            with contextlib.suppress(Exception):
+                cdp = await context.new_cdp_session(page)
+                try:
+                    await cdp.send(
+                        "Storage.clearDataForOrigin",
+                        {"origin": origin, "storageTypes": "all"},
+                    )
+                finally:
+                    with contextlib.suppress(Exception):
+                        await cdp.detach()
+            with contextlib.suppress(Exception):
+                await context.clear_cookies()
+        with contextlib.suppress(Exception):
+            await page.evaluate(
+                """async () => {
+                    try { localStorage.clear(); } catch (_) {}
+                    try { sessionStorage.clear(); } catch (_) {}
+                    try {
+                        if (navigator.serviceWorker) {
+                            const regs = await navigator.serviceWorker.getRegistrations();
+                            await Promise.all(regs.map(r => r.unregister()));
+                        }
+                    } catch (_) {}
+                    try {
+                        if (window.indexedDB && typeof indexedDB.databases === 'function') {
+                            const dbs = await indexedDB.databases();
+                            await Promise.all(
+                                dbs
+                                    .filter(d => d && d.name)
+                                    .map(d => new Promise((res) => {
+                                        const req = indexedDB.deleteDatabase(d.name);
+                                        req.onsuccess = req.onerror = req.onblocked = () => res();
+                                    }))
+                            );
+                        }
+                    } catch (_) {}
+                }"""
+            )
+
     async def start(self) -> None:
         self._running = True
         self._watchdog_task = asyncio.create_task(self._watchdog_loop())

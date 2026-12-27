@@ -43,6 +43,7 @@ class MockWhatsAppController:
         self.selectors: SelectorBundle = load_selectors()
         self.selector_warnings: list[str] = []
         self.reload_count: int = 0
+        self.disconnect_count: int = 0
 
     def set_event_callback(self, callback: WhatsAppEventCallback) -> None:
         self._callback = callback
@@ -66,6 +67,12 @@ class MockWhatsAppController:
 
     async def reload_page(self) -> bool:
         self.reload_count += 1
+        return True
+
+    async def disconnect_account(self) -> bool:
+        self.disconnect_count += 1
+        self.active_call_peer = None
+        await self.set_link_state(WhatsAppLinkState.NEEDS_LINK)
         return True
 
     async def set_link_state(self, state: WhatsAppLinkState) -> None:
