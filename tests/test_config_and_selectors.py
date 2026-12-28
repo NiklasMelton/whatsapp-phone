@@ -102,7 +102,9 @@ def test_bundled_voice_prompts_have_valid_audio_frames() -> None:
 
 
 def test_version_file_readable() -> None:
-    assert get_version() == "0.1.0"
+    expected = (Path(__file__).resolve().parents[1] / "VERSION").read_text(encoding="utf-8").strip()
+    assert expected
+    assert get_version() == expected
 
 
 def test_resolve_release_root_env_override(

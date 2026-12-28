@@ -14,7 +14,7 @@ def get_version() -> str:
         text = version_file.read_text(encoding="utf-8").strip()
         if text:
             return text
-    return "0.1.0"
+    return "0.2.0"
 
 
 __version__ = get_version()

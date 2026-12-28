@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "whatsapp-phone"
-version = "0.1.0"
+version = "0.2.0"
 description = "Turnkey Raspberry Pi 4 + Grandstream HT801 v2 appliance software stack for a 24/7 WhatsApp Voice Phone"
 readme = "README.md"
 requires-python = ">=3.11"
