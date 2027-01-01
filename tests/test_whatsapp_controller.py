@@ -83,7 +83,11 @@ class _FakeWhatsAppPage:
             self.visible.discard("button[data-testid='camera-turn-off']")
             self.visible.discard("button[aria-label='Turn camera off']")
             return
-        if "Accept" in selector:
+        if (
+            "Accept" in selector
+            or "voip-accept-call-button" in selector
+            or "aria-label='Join'" in selector
+        ):
             if self.popup_on_first_accept:
                 self.popup_on_first_accept = False
                 self.camera_dialog_open = True
@@ -91,16 +95,39 @@ class _FakeWhatsAppPage:
             if not self.accept_stuck:
                 self.visible.discard("button[aria-label='Accept']")
                 self.visible.discard("button[aria-label='Decline']")
+                self.visible.discard("[data-testid='voip-accept-call-button']")
+                self.visible.discard("[data-testid='voip-reject-call-button']")
+                self.visible.discard(
+                    "[role='toolbar'][aria-label='Call controls'] button[aria-label='Join']"
+                )
+                self.visible.discard(
+                    "[role='toolbar'][aria-label='Call controls'] button[aria-label='Ignore']"
+                )
                 self.visible.add("button[aria-label='End call']")
+                self.visible.add("[data-testid='voip-end-call-button']")
                 self.visible.add("[data-testid='voip-container-video-call']")
             return
-        if "Decline" in selector:
+        if (
+            "Decline" in selector
+            or "voip-reject-call-button" in selector
+            or "aria-label='Ignore'" in selector
+        ):
             self.visible.discard("button[aria-label='Accept']")
             self.visible.discard("button[aria-label='Decline']")
+            self.visible.discard("[data-testid='voip-accept-call-button']")
+            self.visible.discard("[data-testid='voip-reject-call-button']")
+            self.visible.discard(
+                "[role='toolbar'][aria-label='Call controls'] button[aria-label='Join']"
+            )
+            self.visible.discard(
+                "[role='toolbar'][aria-label='Call controls'] button[aria-label='Ignore']"
+            )
             return
-        if "End call" in selector:
+        if "End call" in selector or "voip-end-call-button" in selector:
             self.visible.discard("button[aria-label='End call']")
+            self.visible.discard("[data-testid='voip-end-call-button']")
             self.visible.discard("[data-testid='voip-container-video-call']")
+            self.visible.discard("[data-testid='voip-container-connected-lonely']")
             return
 
 
@@ -807,5 +834,169 @@ def test_health_check_keeps_needs_link_during_phone_pairing_and_flags_disabled_w
         page.probe_result["callingDisabled"] = False
         await ctrl._check_health_and_state()
         assert not any("enable_web_calling=false" in w for w in ctrl.status().selector_warnings)
+
+    asyncio.run(_run())
+
+
+def test_incoming_group_call_answer_decline_and_end_via_testid_and_aria_fallbacks() -> None:
+    async def _run() -> None:
+        # 1. Primary path: incoming group call matched via stable data-testid attributes
+        page_testid = _FakeWhatsAppPage(
+            visible={
+                "[data-testid='voip-accept-call-button']",
+                "[data-testid='voip-reject-call-button']",
+            }
+        )
+        ctrl_testid = _make_controller(page_testid)
+        assert await ctrl_testid.answer_incoming_call() is True
+        assert page_testid.clicks == ["[data-testid='voip-accept-call-button']"]
+        assert await ctrl_testid.end_call() is True
+        assert page_testid.clicks[-1] == "[data-testid='voip-end-call-button']"
+
+        # 2. Fallback path: incoming group call matched via Call controls Join/Ignore aria-labels
+        join_sel = "[role='toolbar'][aria-label='Call controls'] button[aria-label='Join']"
+        ignore_sel = "[role='toolbar'][aria-label='Call controls'] button[aria-label='Ignore']"
+        page_join = _FakeWhatsAppPage(visible={join_sel, ignore_sel})
+        ctrl_join = _make_controller(page_join)
+        assert await ctrl_join.answer_incoming_call() is True
+        assert page_join.clicks == [join_sel]
+
+        # 3. Decline incoming group call via Ignore fallback and via voip-reject-call-button
+        page_ignore = _FakeWhatsAppPage(visible={join_sel, ignore_sel})
+        ctrl_ignore = _make_controller(page_ignore)
+        assert await ctrl_ignore.decline_incoming_call() is True
+        assert page_ignore.clicks == [ignore_sel]
+
+        page_reject = _FakeWhatsAppPage(
+            visible={
+                "[data-testid='voip-accept-call-button']",
+                "[data-testid='voip-reject-call-button']",
+            }
+        )
+        ctrl_reject = _make_controller(page_reject)
+        assert await ctrl_reject.decline_incoming_call() is True
+        assert page_reject.clicks == ["[data-testid='voip-reject-call-button']"]
+
+    asyncio.run(_run())
+
+
+class _FakeSpaDirectPage:
+    def __init__(
+        self,
+        *,
+        open_result: dict[str, Any],
+        poll_states: list[dict[str, Any]],
+        prev_header: str = "Old Chat",
+    ) -> None:
+        self._open_result = dict(open_result)
+        self._poll_states = list(poll_states)
+        self.prev_header = prev_header
+        self.clicks: list[str] = []
+        self.poll_count = 0
+
+    def locator(self, selector: str) -> _FakeNewChatLocator:
+        return _FakeNewChatLocator(self, selector)  # type: ignore[arg-type]
+
+    async def evaluate(self, script: str, arg: Any = None) -> Any:
+        # _dismiss_blocking_overlays / _dismiss_call_blocking_dialogs
+        if isinstance(arg, dict) and "callGuardSels" in arg:
+            return {"action": "none", "text": ""}
+        if isinstance(arg, list):
+            if any("header" in s for s in arg):
+                return self.prev_header
+            return False
+        # _try_spa_direct_dial open call
+        if isinstance(arg, dict) and "digits" in arg:
+            return self._open_result
+        # _try_spa_direct_dial poll call
+        if isinstance(arg, dict) and "callSels" in arg:
+            self.poll_count += 1
+            if len(self._poll_states) > 1:
+                return self._poll_states.pop(0)
+            return self._poll_states[0]
+        return None
+
+
+def test_spa_direct_dial_waits_for_header_swap_and_clicks_voice_call() -> None:
+    from whatsapp_phone.whatsapp.interface import CallAttemptResult, WhatsAppLinkState
+
+    async def _run() -> None:
+        call_sel = "#main header button[aria-label='Voice call']"
+        page = _FakeSpaDirectPage(
+            prev_header="Nik",
+            open_result={
+                "status": "opening",
+                "chatId": "36039120973829@lid",
+                "prevActiveId": "147249346670811@lid",
+                "chatName": "Sister",
+                "hasGetActive": True,
+                "seq": 1,
+                "via": "existing",
+            },
+            poll_states=[
+                # 1-frame stale header race: activeId updated before React swapped header
+                {
+                    "activeId": "36039120973829@lid",
+                    "title": "Nik",
+                    "callSel": call_sel,
+                    "openDoneSeq": 0,
+                },
+                # React swapped header -> safe to click Voice call
+                {
+                    "activeId": "36039120973829@lid",
+                    "title": "Sister",
+                    "callSel": call_sel,
+                    "openDoneSeq": 0,
+                },
+            ],
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+        ctrl._link_state = WhatsAppLinkState.LINKED
+
+        res = await ctrl.place_voice_call("+353834404454")
+        assert res == CallAttemptResult.RINGING
+        assert page.poll_count == 2
+        assert page.clicks == [call_sel]
+        assert ctrl._active_chat_phone == "+353834404454"
+        assert ctrl._active_chat_title == "Sister"
+
+    asyncio.run(_run())
+
+
+def test_spa_direct_dial_returns_not_on_whatsapp_fast() -> None:
+    from whatsapp_phone.whatsapp.interface import CallAttemptResult, WhatsAppLinkState
+
+    async def _run() -> None:
+        page = _FakeSpaDirectPage(
+            open_result={"status": "not_on_whatsapp"},
+            poll_states=[],
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+        ctrl._link_state = WhatsAppLinkState.LINKED
+
+        res = await ctrl.place_voice_call("+15550100199")
+        assert res == CallAttemptResult.NOT_ON_WHATSAPP
+        assert page.clicks == []
+
+    asyncio.run(_run())
+
+
+def test_spa_direct_dial_falls_back_cleanly_when_unavailable() -> None:
+    async def _run() -> None:
+        page = _FakeSpaDirectPage(
+            open_result={"status": "unavailable"},
+            poll_states=[],
+        )
+        ctrl = PlaywrightWhatsAppController()
+        ctrl._page = page
+        ctrl._cdp_connected = True
+
+        res = await ctrl._try_spa_direct_dial("+18166950982", t0=0.0)
+        assert res is None
+        assert page.clicks == []
 
     asyncio.run(_run())

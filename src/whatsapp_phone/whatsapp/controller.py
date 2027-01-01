@@ -36,13 +36,13 @@ logger = logging.getLogger(__name__)
 _OBSERVER_JS = r"""
 (selectors) => {
   window.__wpSelectors = selectors;
-  if (window.__wpObserverVersion === 3) {
+  if (window.__wpObserverVersion === 4) {
     return;
   }
   if (window.__wpObserver && typeof window.__wpObserver.disconnect === 'function') {
     window.__wpObserver.disconnect();
   }
-  window.__wpObserverVersion = 3;
+  window.__wpObserverVersion = 4;
   window.__wpObserverInstalled = true;
 
   let lastIncomingKey = null;
@@ -74,17 +74,21 @@ _OBSERVER_JS = r"""
       return true;
     }
     const container =
+      queryFirst([
+        "[data-testid='voip-container-lobby']",
+        "[data-testid='voip-container-incoming-video-call']",
+        "[data-testid='voip-container-audio-call']",
+      ]) ||
       (incomingEl &&
         typeof incomingEl.closest === 'function' &&
-        incomingEl.closest("[role='dialog'], [data-testid*='voip'], [data-testid*='call']")) ||
+        incomingEl.closest(
+          "[role='dialog'], [data-testid^='voip-container'], [data-testid='incoming-call-banner']"
+        )) ||
       incomingEl;
     if (!container) return false;
-    const label = (
-      (container.getAttribute && container.getAttribute('aria-label')) ||
-      container.innerText ||
-      ''
-    );
-    return /video\s+call/i.test(label);
+    const ariaLabel = (container.getAttribute && container.getAttribute('aria-label')) || '';
+    const text = container.innerText || '';
+    return /video\s+call/i.test(`${ariaLabel} ${text}`);
   };
 
   const inspect = () => {
@@ -899,9 +903,18 @@ class PlaywrightWhatsAppController:
                         )
                         return CallAttemptResult.RINGING
                 except Exception as exc:
-                    logger.warning("same_chat fast dial failed (%s); trying New chat", exc)
+                    logger.warning("same_chat fast dial failed (%s); trying SPA direct", exc)
 
-                # 2. Fast in-SPA path (~1-2s): open via New chat search without reloading page
+                # 2. Direct in-SPA path (~0.5-1.0s): open chat via WhatsApp Web store/Cmd
+                #    without reloading the SPA or driving the New chat drawer.
+                try:
+                    spa_result = await self._try_spa_direct_dial(e164_phone, t0=t0)
+                    if spa_result is not None:
+                        return spa_result
+                except Exception as exc:
+                    logger.warning("spa_direct dial failed (%s); trying New chat", exc)
+
+                # 3. Fast in-SPA drawer fallback (~1-2s): open via New chat search
                 try:
                     if await self._try_fast_new_chat_dial(e164_phone):
                         dt = asyncio.get_running_loop().time() - t0
@@ -917,8 +930,8 @@ class PlaywrightWhatsAppController:
                     )
                     await self._close_new_chat_drawer()
 
-                # 3. Authoritative fallback (~8-10s): full URL navigation
-                #    Handles unsaved/invalid numbers and survives New Chat UI changes.
+                # 4. Authoritative fallback (~20s): full URL navigation
+                #    Survives internal module & New Chat UI changes.
                 return await self._place_voice_call_via_url(e164_phone, t0=t0)
             except Exception as exc:
                 self._last_error = f"place_voice_call failed: {exc}"
@@ -1097,6 +1110,262 @@ class PlaywrightWhatsAppController:
         self._last_dial_click_ts = asyncio.get_running_loop().time()
         return True
 
+    async def _try_spa_direct_dial(
+        self, e164_phone: str, *, t0: float
+    ) -> CallAttemptResult | None:
+        """Open any chat (saved or unsaved) directly via WhatsApp Web's SPA modules (~0.5-1s).
+
+        Returns `CallAttemptResult.RINGING` or `CallAttemptResult.NOT_ON_WHATSAPP` on an
+        authoritative outcome, or `None` to fall back cleanly to UI/URL dialing.
+        """
+        if self._page is None:
+            return None
+        target_digits = _digits_only(e164_phone)
+        if not target_digits:
+            return None
+
+        header_sels = list(self.selectors.chat_and_dial.get("chat_header_title", ()))
+        call_sels = list(self.selectors.chat_and_dial.get("voice_call_button", ()))
+        if not call_sels:
+            return None
+
+        prev_title = await self._current_chat_header_title()
+
+        try:
+            open_res: dict[str, Any] = await asyncio.wait_for(
+                self._page.evaluate(
+                    """async ({digits}) => {
+                        try {
+                            if (typeof window.require !== "function") {
+                                return {status: "unavailable"};
+                            }
+                            const widMod = window.require("WAWebWidFactory");
+                            const findMod = window.require("WAWebFindChatAction");
+                            const cmdMod = window.require("WAWebCmd");
+                            const chatColMod = window.require("WAWebChatCollection");
+                            if (
+                                !widMod || typeof widMod.createWid !== "function" ||
+                                !findMod || !cmdMod || !cmdMod.Cmd ||
+                                typeof cmdMod.Cmd.openChatBottom !== "function"
+                            ) {
+                                return {status: "unavailable"};
+                            }
+
+                            let queryMod = null;
+                            try {
+                                queryMod = window.require("WAWebQueryExistsJob");
+                            } catch (_) {}
+
+                            const chatCol = chatColMod && chatColMod.ChatCollection;
+                            const hasGetActive = Boolean(
+                                chatCol && typeof chatCol.getActive === "function"
+                            );
+                            const prevActive = hasGetActive ? chatCol.getActive() : null;
+                            const prevActiveId = prevActive && prevActive.id
+                                ? String(prevActive.id)
+                                : "";
+
+                            const wid = widMod.createWid(digits + "@c.us");
+                            let chat = null;
+                            let via = "";
+                            if (typeof findMod.findExistingChat === "function") {
+                                try {
+                                    const ex = await findMod.findExistingChat(wid);
+                                    chat = ex && ex.chat ? ex.chat : ex;
+                                    if (chat) via = "existing";
+                                } catch (_) {}
+                            }
+
+                            if (!chat) {
+                                if (
+                                    queryMod &&
+                                    typeof queryMod.queryPhoneExists === "function"
+                                ) {
+                                    const qr = await queryMod.queryPhoneExists("+" + digits);
+                                    if (!qr || !qr.wid) {
+                                        if (navigator.onLine === false) {
+                                            return {status: "unavailable"};
+                                        }
+                                        return {status: "not_on_whatsapp"};
+                                    }
+                                    if (typeof findMod.findOrCreateLatestChat === "function") {
+                                        const fc = await findMod.findOrCreateLatestChat(qr.wid);
+                                        chat = fc && fc.chat ? fc.chat : fc;
+                                        via = "query_create";
+                                    }
+                                } else if (
+                                    typeof findMod.findOrCreateLatestChat === "function"
+                                ) {
+                                    const fc = await findMod.findOrCreateLatestChat(wid);
+                                    chat = fc && fc.chat ? fc.chat : fc;
+                                    via = "create";
+                                }
+                            }
+
+                            if (!chat || !chat.id) {
+                                return {status: "unavailable"};
+                            }
+
+                            const chatId = String(chat.id);
+                            const chatName = String(
+                                chat.formattedTitle || chat.name || ""
+                            ).trim();
+                            const seq = (window.__wpSpaOpenSeq || 0) + 1;
+                            window.__wpSpaOpenSeq = seq;
+                            window.__wpSpaOpenDoneSeq = 0;
+
+                            if (prevActiveId && prevActiveId === chatId) {
+                                window.__wpSpaOpenDoneSeq = seq;
+                                return {
+                                    status: "already_active",
+                                    chatId,
+                                    prevActiveId,
+                                    chatName,
+                                    hasGetActive,
+                                    seq,
+                                    via,
+                                };
+                            }
+
+                            Promise.resolve(cmdMod.Cmd.openChatBottom({ chat }))
+                                .catch(() => {})
+                                .finally(() => {
+                                    if (window.__wpSpaOpenSeq === seq) {
+                                        window.__wpSpaOpenDoneSeq = seq;
+                                    }
+                                });
+
+                            return {
+                                status: "opening",
+                                chatId,
+                                prevActiveId,
+                                chatName,
+                                hasGetActive,
+                                seq,
+                                via,
+                            };
+                        } catch (err) {
+                            return {status: "error", error: String(err)};
+                        }
+                    }""",
+                    {"digits": target_digits},
+                ),
+                timeout=4.0,
+            )
+        except Exception as exc:
+            logger.debug("spa_direct evaluate failed (%s)", exc)
+            return None
+
+        status = str(open_res.get("status", "unavailable"))
+        if status == "not_on_whatsapp":
+            dt = asyncio.get_running_loop().time() - t0
+            logger.info(
+                "WhatsApp number %s is not registered (spa_direct in %.2fs)",
+                e164_phone,
+                dt,
+            )
+            return CallAttemptResult.NOT_ON_WHATSAPP
+
+        if status not in {"opening", "already_active"}:
+            return None
+
+        target_chat_id = str(open_res.get("chatId", ""))
+        prev_active_id = str(open_res.get("prevActiveId", ""))
+        chat_name = str(open_res.get("chatName", "")).strip()
+        has_get_active = bool(open_res.get("hasGetActive"))
+        open_seq = int(open_res.get("seq") or 0)
+        already_active = status == "already_active" or (
+            bool(prev_active_id) and prev_active_id == target_chat_id
+        )
+
+        # Poll until the target chat's #main header & Voice call button are rendered.
+        # Guard against a 1-frame race where ChatCollection.getActive() updates before
+        # React re-renders #main header by requiring either header change or openChatBottom
+        # completion when switching away from a different chat.
+        deadline = asyncio.get_running_loop().time() + 3.0
+        while asyncio.get_running_loop().time() < deadline:
+            state: dict[str, Any] = await self._page.evaluate(
+                """({headerSels, callSels}) => {
+                    const isVis = (el) => {
+                        if (!el) return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0;
+                    };
+                    let activeId = "";
+                    try {
+                        const mod = window.require("WAWebChatCollection");
+                        const col = mod && mod.ChatCollection;
+                        const act = col && typeof col.getActive === "function"
+                            ? col.getActive()
+                            : null;
+                        if (act && act.id) activeId = String(act.id);
+                    } catch (_) {}
+                    let title = "";
+                    for (const s of headerSels) {
+                        try {
+                            const el = document.querySelector(s);
+                            if (isVis(el)) {
+                                const t = (el.getAttribute("title") || el.innerText || "").trim();
+                                if (t) { title = t; break; }
+                            }
+                        } catch (_) {}
+                    }
+                    let callSel = null;
+                    for (const s of callSels) {
+                        try {
+                            if (isVis(document.querySelector(s))) { callSel = s; break; }
+                        } catch (_) {}
+                    }
+                    return {
+                        activeId,
+                        title,
+                        callSel,
+                        openDoneSeq: Number(window.__wpSpaOpenDoneSeq || 0),
+                    };
+                }""",
+                {"headerSels": header_sels, "callSels": call_sels},
+            )
+            cur_title = str(state.get("title", "")).strip()
+            call_sel = state.get("callSel")
+            active_id = str(state.get("activeId", ""))
+            open_done = int(state.get("openDoneSeq") or 0) >= open_seq
+
+            active_ok = (active_id == target_chat_id) if has_get_active else True
+            if already_active:
+                header_ready = True
+            else:
+                header_changed = bool(cur_title) and (cur_title != prev_title)
+                name_matches = bool(cur_title and chat_name) and (
+                    cur_title.lower() == chat_name.lower()
+                )
+                header_ready = header_changed or (
+                    open_done and (not prev_title or name_matches or active_ok)
+                )
+
+            if active_ok and header_ready and call_sel:
+                self._clear_selector_warning("voice_call_button")
+                await self._page.locator(str(call_sel)).first.click(timeout=2500)
+                self._last_dial_click_ts = asyncio.get_running_loop().time()
+                if cur_title:
+                    self._active_chat_phone = e164_phone
+                    self._active_chat_title = cur_title
+                dt = asyncio.get_running_loop().time() - t0
+                logger.info(
+                    "Placed WhatsApp voice call to %s in %.2fs (spa_direct:%s)",
+                    e164_phone,
+                    dt,
+                    open_res.get("via", "open"),
+                )
+                return CallAttemptResult.RINGING
+
+            await asyncio.sleep(0.025)
+
+        logger.info(
+            "spa_direct chat open timed out waiting for Voice call button for %s; trying fallback",
+            e164_phone,
+        )
+        return None
+
     async def _close_new_chat_drawer(self) -> None:
         if self._page is None:
             return
@@ -1135,10 +1404,35 @@ class PlaywrightWhatsAppController:
                 await self._close_new_chat_drawer()
                 return False
 
+        # Tag the active search input before filling because WhatsApp Web clears
+        # aria-label and placeholder as soon as text is entered into the box.
+        with contextlib.suppress(Exception):
+            await self._page.evaluate(
+                """(searchSels) => {
+                    for (const prev of document.querySelectorAll('[data-wp-search-input]')) {
+                        prev.removeAttribute('data-wp-search-input');
+                    }
+                    for (const s of searchSels || []) {
+                        try {
+                            const el = document.querySelector(s);
+                            if (el) {
+                                const r = el.getBoundingClientRect();
+                                if (r.width > 0 && r.height > 0) {
+                                    el.setAttribute('data-wp-search-input', '1');
+                                    break;
+                                }
+                            }
+                        } catch (_) {}
+                    }
+                }""",
+                search_sels,
+            )
+
         await search_input.fill(e164_phone)
 
         selected_title = ""
         match_kind = ""
+        last_status = "waiting"
         found_target = False
         no_results_since: float | None = None
         ambiguous_since: float | None = None
@@ -1167,21 +1461,42 @@ class PlaywrightWhatsAppController:
                         };
 
                         // Verify the search input actually contains our target digits so we
-                        // never match a stale pre-fill contact list.
+                        // never match a stale pre-fill contact list. Check tagged element
+                        // first because WhatsApp clears aria-label once the input has text.
                         let inputDigits = "";
-                        for (const s of searchSels || []) {
+                        const readDigits = (el) => {
+                            const raw = (
+                                typeof el.value === "string"
+                                    ? el.value
+                                    : (el.textContent || "")
+                            );
+                            return raw.replace(/\\D+/g, "");
+                        };
+                        const probeSels = ["[data-wp-search-input='1']", ...(searchSels || [])];
+                        for (const s of probeSels) {
                             try {
                                 const inp = document.querySelector(s);
                                 if (isVis(inp)) {
-                                    const raw = (
-                                        typeof inp.value === "string"
-                                            ? inp.value
-                                            : (inp.textContent || "")
-                                    );
-                                    inputDigits = raw.replace(/\\D+/g, "");
-                                    break;
+                                    inputDigits = readDigits(inp);
+                                    if (inputDigits) break;
                                 }
                             } catch (_) {}
+                        }
+                        if (!inputDigits) {
+                            const fallbackInputs = document.querySelectorAll(
+                                "input, [contenteditable='true']"
+                            );
+                            for (const inp of fallbackInputs) {
+                                if (!isVis(inp)) continue;
+                                const r = inp.getBoundingClientRect();
+                                if (r.left < 460 && r.top < 150) {
+                                    const d = readDigits(inp);
+                                    if (d) {
+                                        inputDigits = d;
+                                        break;
+                                    }
+                                }
+                            }
                         }
                         if (targetDigits && inputDigits !== targetDigits) {
                             return {status: "waiting"};
@@ -1299,6 +1614,7 @@ class PlaywrightWhatsAppController:
 
             now_ts = asyncio.get_running_loop().time()
             status = str(probe.get("status", "waiting"))
+            last_status = status
             if status == "found":
                 found_target = True
                 match_kind = "digits"
@@ -1365,8 +1681,10 @@ class PlaywrightWhatsAppController:
 
         if not found_target:
             logger.info(
-                "Fast New chat search found no direct match for %s; falling back to URL dial",
+                "Fast New chat search found no direct match for %s (last_status=%s); "
+                "falling back to URL dial",
                 e164_phone,
+                last_status,
             )
             await self._close_new_chat_drawer()
             return False
@@ -1384,7 +1702,8 @@ class PlaywrightWhatsAppController:
                         const r = el.getBoundingClientRect();
                         return r.width > 0 && r.height > 0;
                     };
-                    const drawerOpen = searchSels.some(s => {
+                    const drawerSels = ["[data-wp-search-input='1']", ...(searchSels || [])];
+                    const drawerOpen = drawerSels.some(s => {
                         try { return isVis(document.querySelector(s)); } catch (_) { return false; }
                     });
                     let title = "";
@@ -1780,14 +2099,16 @@ class PlaywrightWhatsAppController:
             # If user hung up right after Voice Call click, wait briefly for End Call
             recent_dial = self._last_dial_click_ts > 0.0 and (now - self._last_dial_click_ts) < 4.0
             deadline = now + 2.5
+            attempted_click = False
 
             while asyncio.get_running_loop().time() < deadline:
                 if await self._dismiss_call_blocking_dialogs():
                     await asyncio.sleep(0.08)
 
                 if await self._any_visible_fast(end_sels):
+                    attempted_click = True
                     if await self._click_clean(
-                        end_sels, visible_timeout_ms=200, click_timeout_ms=900
+                        end_sels, visible_timeout_ms=200, click_timeout_ms=1500
                     ):
                         logger.info("WhatsApp end_call click -> True")
                         return True
@@ -1795,13 +2116,18 @@ class PlaywrightWhatsAppController:
                     continue
 
                 if await self._any_visible_fast(decline_sels):
+                    attempted_click = True
                     if await self._click_clean(
-                        decline_sels, visible_timeout_ms=200, click_timeout_ms=900
+                        decline_sels, visible_timeout_ms=200, click_timeout_ms=1500
                     ):
                         logger.info("WhatsApp end_call fallback decline click -> True")
                         return True
                     await asyncio.sleep(0.08)
                     continue
+
+                if attempted_click:
+                    logger.info("WhatsApp end_call click -> True (call controls cleared)")
+                    return True
 
                 if recent_dial:
                     await asyncio.sleep(0.1)

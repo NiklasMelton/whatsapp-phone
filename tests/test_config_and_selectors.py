@@ -75,14 +75,34 @@ def test_selectors_json_loads_and_formats_send_url() -> None:
     assert bundle.chat_and_dial["voice_call_button"]
     assert bundle.linking_phone_number["pairing_code_container"]
     assert bundle.call_controls["incoming_call_banner"]
+    assert "[data-testid='voip-accept-call-button']" in (
+        bundle.call_controls["incoming_call_banner"]
+    )
+    assert "button[aria-label='Accept']" in bundle.call_controls["incoming_call_banner"]
+    assert "[role='toolbar'][aria-label='Call controls'] button[aria-label='Join']" in (
+        bundle.call_controls["incoming_call_banner"]
+    )
     assert "[data-testid='voip-container-incoming-video-call']" in (
         bundle.call_controls["incoming_call_banner"]
     )
+    assert "[data-testid='voip-accept-call-button']" in bundle.call_controls["accept_call_button"]
+    assert "[role='toolbar'][aria-label='Call controls'] button[aria-label='Join']" in (
+        bundle.call_controls["accept_call_button"]
+    )
+    assert "[data-testid='voip-reject-call-button']" in bundle.call_controls["decline_call_button"]
+    assert "[role='toolbar'][aria-label='Call controls'] button[aria-label='Ignore']" in (
+        bundle.call_controls["decline_call_button"]
+    )
+    assert "[data-testid='voip-end-call-button']" in bundle.call_controls["end_call_button"]
     assert bundle.call_controls["camera_off_button"]
     assert bundle.call_controls["incoming_video_call_markers"]
     assert "[data-testid='voip-container-video-call']" in (
         bundle.call_controls["active_call_markers"]
     )
+    assert "[data-testid='voip-container-connected-lonely']" in (
+        bundle.call_controls["active_call_markers"]
+    )
+    assert "[data-testid='voip-end-call-button']" in bundle.call_controls["active_call_markers"]
 
 
 def test_bundled_voice_prompts_have_valid_audio_frames() -> None:
